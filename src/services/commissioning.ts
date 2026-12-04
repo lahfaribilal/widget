@@ -2,6 +2,9 @@ import type { ObjectSet } from "@osdk/client";
 import type { VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
 
 export const PAGE_SIZE = 50;
+export const CHOICE_PAGE_SIZE = 200;
+export const CHOICE_CONCURRENCY = 3;
+export const CHOICE_CACHE_TTL_MS = 5 * 60_000;
 const FACET_LIMIT = 10_000;
 export type PopulationSource = ObjectSet<VehicleManagementByProjectTable1>;
 export type VehicleSource = ObjectSet<VmVehicleManagementMain>;
@@ -391,6 +394,7 @@ export function normalizeProjectPage(page: ProjectPage, vehicles: ReadonlyMap<st
 export async function loadVehiclesForPage(
   source: VehicleSource, records: readonly ProjectRecord[], signal: AbortSignal,
   fields: readonly (typeof VEHICLE_FIELDS[number] | CharacteristicField)[] = VEHICLE_FIELDS,
+  pageSize = PAGE_SIZE,
 ): Promise<Map<string, VehicleRecord>> {
   signal.throwIfAborted();
   const keys = [...new Set(records.map(record => record.pkLink).filter((key): key is string => Boolean(key)))];
@@ -403,7 +407,7 @@ export async function loadVehiclesForPage(
   do {
     signal.throwIfAborted();
     const page = await matching.fetchPage({
-      $select: [...fields], $pageSize: PAGE_SIZE, $nextPageToken: cursor, $snapshot: true,
+      $select: [...fields], $pageSize: pageSize, $nextPageToken: cursor, $snapshot: true,
     });
     signal.throwIfAborted();
     for (const vehicle of page.data) {
@@ -421,34 +425,96 @@ export async function loadVehiclesForPage(
 /** Choices use distinct linked vehicles in the bound population and selected projects, as in the mockup. */
 export async function loadCharacteristicOptions(
   source: PopulationSource, vehicles: VehicleSource, projects: string[], signal: AbortSignal,
+  onProgress?: (options: CharacteristicOptions) => void,
 ): Promise<CharacteristicOptions> {
+  signal.throwIfAborted();
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal.addEventListener("abort", abort, { once: true });
   const counts = Object.fromEntries(CHARACTERISTIC_FIELDS.map(field => [field, new Map<string, number>()])) as Record<CharacteristicField, Map<string, number>>;
   const condition = buildPopulationFilter({ ...EMPTY_FILTERS, projects });
   const population = condition ? source.where(condition) : source;
   const seenVehicles = new Set<string>();
   const seenCursors = new Set<string>();
-  let cursor: string | undefined;
-  do {
-    signal.throwIfAborted();
-    const page = await population.fetchPage({ $select: ["pkLink"], $pageSize: PAGE_SIZE, $nextPageToken: cursor, $snapshot: true });
-    signal.throwIfAborted();
-    const unique = page.data.filter(record => {
-      if (!record.pkLink || seenVehicles.has(record.pkLink)) return false;
-      seenVehicles.add(record.pkLink);
-      return true;
-    });
-    const matches = await loadVehiclesForPage(vehicles, unique, signal, ["title", ...CHARACTERISTIC_FIELDS]);
-    for (const vehicle of matches.values()) for (const field of CHARACTERISTIC_FIELDS) {
-      const value = vehicle[field] ?? "";
-      counts[field].set(value, (counts[field].get(value) ?? 0) + 1);
-    }
-    cursor = page.nextPageToken;
-    if (cursor && seenCursors.has(cursor)) throw new Error("Characteristic choices returned a repeated page token. Retry choices.");
-    if (cursor) seenCursors.add(cursor);
-  } while (cursor);
-  return Object.fromEntries(CHARACTERISTIC_FIELDS.map(field => [field,
+  const pending = new Set<Promise<void>>();
+  let failed = false;
+  let failure: unknown;
+  const fail = (error: unknown) => {
+    if (!failed) { failed = true; failure = error; }
+    controller.abort();
+  };
+  const check = () => { if (failed) throw failure; signal.throwIfAborted(); };
+  const snapshot = () => Object.fromEntries(CHARACTERISTIC_FIELDS.map(field => [field,
     [...counts[field]].map(([value, count]) => ({ value, count })).sort((a, b) => a.value.localeCompare(b.value)),
   ])) as CharacteristicOptions;
+  let cursor: string | undefined;
+  try {
+    do {
+      check();
+      const page = await population.fetchPage({ $select: ["pkLink"], $pageSize: CHOICE_PAGE_SIZE, $nextPageToken: cursor, $snapshot: true });
+      check();
+      const unique = page.data.filter(record => {
+        if (!record.pkLink || seenVehicles.has(record.pkLink)) return false;
+        seenVehicles.add(record.pkLink);
+        return true;
+      });
+      if (unique.length) {
+        const loadBatch = async () => {
+          const matches = await loadVehiclesForPage(vehicles, unique, controller.signal, ["title", ...CHARACTERISTIC_FIELDS], CHOICE_PAGE_SIZE);
+          check();
+          for (const vehicle of matches.values()) for (const field of CHARACTERISTIC_FIELDS) {
+            const value = vehicle[field] ?? "";
+            counts[field].set(value, (counts[field].get(value) ?? 0) + 1);
+          }
+          onProgress?.(snapshot());
+        };
+        const task: Promise<void> = loadBatch().catch(fail).finally(() => { pending.delete(task); });
+        pending.add(task);
+      }
+      cursor = page.nextPageToken;
+      if (cursor && seenCursors.has(cursor)) throw new Error("Characteristic choices returned a repeated page token. Retry choices.");
+      if (cursor) seenCursors.add(cursor);
+      if (pending.size >= CHOICE_CONCURRENCY) { await Promise.race(pending); check(); }
+    } while (cursor);
+    await Promise.all(pending);
+    check();
+    return snapshot();
+  } catch (error) {
+    fail(error);
+    await Promise.all(pending);
+    throw failure;
+  } finally {
+    signal.removeEventListener("abort", abort);
+    controller.abort();
+  }
+}
+
+/** Widget-session cache: only complete results, isolated by both object sets and project selection. */
+export function createCharacteristicOptionsLoader(now: () => number = Date.now) {
+  type Entry = { source: PopulationSource; vehicles: VehicleSource; key: string; expires: number; value: CharacteristicOptions };
+  let entries: Entry[] = [];
+  const projectKey = (projects: string[]) => JSON.stringify([...new Set(projects)].sort());
+  const invalidate = (source: PopulationSource, vehicles: VehicleSource, projects: string[]) => {
+    const key = projectKey(projects);
+    entries = entries.filter(entry => entry.source !== source || entry.vehicles !== vehicles || entry.key !== key);
+  };
+  return {
+    invalidate,
+    async load(source: PopulationSource, vehicles: VehicleSource, projects: string[], signal: AbortSignal,
+      onProgress?: (options: CharacteristicOptions) => void): Promise<CharacteristicOptions> {
+      signal.throwIfAborted();
+      const key = projectKey(projects);
+      entries = entries.filter(entry => entry.expires > now());
+      const cached = entries.find(entry => entry.source === source && entry.vehicles === vehicles && entry.key === key);
+      if (cached) return cached.value;
+      const value = await loadCharacteristicOptions(source, vehicles, projects, signal, onProgress);
+      signal.throwIfAborted();
+      invalidate(source, vehicles, projects);
+      entries.push({ source, vehicles, key, expires: now() + CHOICE_CACHE_TTL_MS, value });
+      entries = entries.slice(-8);
+      return value;
+    },
+  };
 }
 
 /** Fetch one requested page. Subsequent pages require explicit navigation. */

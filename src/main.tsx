@@ -8,7 +8,7 @@ import {
   DATE_LABELS, EMPTY_FILTERS, PAGE_SIZE, assessCommissioning, changedDates, dateFromDay,
   dayNumber, editDateDraft, formatDate, loadPopulationPage, loadPopulationOptions,
   loadPopulationCounts, localToday, populationFilterKey, IDENTIFIER_LABELS, vehicleIdentifierText,
-  CHARACTERISTIC_FIELDS, CHARACTERISTIC_LABELS, loadCharacteristicOptions, type CharacteristicOptions,
+  CHARACTERISTIC_FIELDS, CHARACTERISTIC_LABELS, createCharacteristicOptionsLoader, type CharacteristicOptions,
   validateDates, type CommissioningDates, type CommissioningRow, type DateDraft,
   type DateField, type FilterOption, type PopulationFilters, type PopulationSource,
   type PopulationCounts, type PopulationOptions, type VehicleSource, type VehicleIdentifier,
@@ -211,9 +211,10 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
   const [countsRetry, setCountsRetry] = useState(0);
   const [characteristicsOpen, setCharacteristicsOpen] = useState(false);
   const [characteristicsRetry, setCharacteristicsRetry] = useState(0);
+  const characteristicLoader = useMemo(() => createCharacteristicOptionsLoader(), []);
   const [characteristicsState, setCharacteristicsState] = useState<{
-    source?: PopulationSource; vehicles?: VehicleSource; projectsKey?: string; value?: CharacteristicOptions; error: string;
-  }>({ error: "" });
+    source?: PopulationSource; vehicles?: VehicleSource; projectsKey?: string; value?: CharacteristicOptions; error: string; loading: boolean;
+  }>({ error: "", loading: false });
   const characteristicPanelId = useId();
   const characteristicButton = useRef<HTMLButtonElement>(null);
   const projectsKey = JSON.stringify([...filters.projects].sort());
@@ -276,18 +277,21 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
     if (!characteristicsOpen) return;
     const controller = new AbortController();
     const scope = { source, vehicles: vehicleSource, projectsKey };
-    setCharacteristicsState({ ...scope, error: "" });
+    setCharacteristicsState({ ...scope, error: "", loading: true });
     if (!source || !vehicleSource) {
-      setCharacteristicsState({ ...scope, error: "Waiting for the vehicle population connection." });
+      setCharacteristicsState({ ...scope, error: "Waiting for the vehicle population connection.", loading: false });
       return () => controller.abort();
     }
-    loadCharacteristicOptions(source, vehicleSource, JSON.parse(projectsKey) as string[], controller.signal).then(value => {
-      if (!controller.signal.aborted) setCharacteristicsState({ ...scope, value, error: "" });
+    characteristicLoader.load(source, vehicleSource, JSON.parse(projectsKey) as string[], controller.signal, value => {
+      if (!controller.signal.aborted) setCharacteristicsState({ ...scope, value, error: "", loading: true });
+    }).then(value => {
+      if (!controller.signal.aborted) setCharacteristicsState({ ...scope, value, error: "", loading: false });
     }).catch(error => {
-      if (!controller.signal.aborted) setCharacteristicsState({ ...scope, error: error instanceof Error ? error.message : "Characteristic choices could not be loaded." });
+      if (!controller.signal.aborted) setCharacteristicsState(previous => ({ ...previous, ...scope,
+        error: error instanceof Error ? error.message : "Characteristic choices could not be loaded.", loading: false }));
     });
     return () => controller.abort();
-  }, [source, vehicleSource, projectsKey, characteristicsOpen, characteristicsRetry]);
+  }, [source, vehicleSource, projectsKey, characteristicsOpen, characteristicsRetry, characteristicLoader]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -346,6 +350,7 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
   const currentCharacteristics = characteristicsState.source === source && characteristicsState.vehicles === vehicleSource && characteristicsState.projectsKey === projectsKey;
   const characteristicOptions = currentCharacteristics ? characteristicsState.value : undefined;
   const characteristicError = currentCharacteristics ? characteristicsState.error : "";
+  const characteristicsLoading = currentCharacteristics ? characteristicsState.loading : true;
   const characteristicCount = CHARACTERISTIC_FIELDS.reduce((sum, field) => sum + (filters.characteristics?.[field]?.length ?? 0), 0);
   const pageIndex = reviewingDrafts ? reviewPage : request.index;
   const canPrevious = pageIndex > 0 && (reviewingDrafts || !loading);
@@ -390,6 +395,11 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
     characteristicButton.current?.focus();
   }
 
+  function refreshCharacteristics() {
+    if (source && vehicleSource) characteristicLoader.invalidate(source, vehicleSource, filters.projects);
+    setCharacteristicsRetry(value => value + 1);
+  }
+
   return (
     <div className="commissioning-widget" ref={root}>
       <main>
@@ -420,15 +430,19 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
         {characteristicsOpen && <section id={characteristicPanelId} className="characteristics-panel" aria-label="Vehicle characteristics">
           <div className="characteristics-heading">
             <div><h2>Vehicle characteristics</h2><p>Choose any values within a field. Different fields must all match.</p></div>
-            <button type="button" className="text-button" onClick={closeCharacteristics}>Done</button>
+            <div><button type="button" className="text-button" onClick={refreshCharacteristics} disabled={characteristicsLoading}>Refresh choices</button>
+              <button type="button" className="text-button" onClick={closeCharacteristics}>Done</button></div>
           </div>
           {characteristicError ? <div className="query-feedback" role="status">Characteristic choices could not be loaded. <span>{characteristicError}</span>
-            <button type="button" className="text-button" onClick={() => setCharacteristicsRetry(value => value + 1)}>Retry choices</button>
-          </div> : !characteristicOptions && <p className="characteristics-note" role="status">Loading choices for vehicles in the selected projects…</p>}
-          <div className="characteristics-grid" aria-busy={!characteristicOptions && !characteristicError}>
+            {characteristicOptions && <span>Choices and counts shown are incomplete.</span>}
+            <button type="button" className="text-button" onClick={refreshCharacteristics}>Retry choices</button>
+          </div> : characteristicsLoading && <p className="characteristics-note" role="status">{characteristicOptions
+            ? "Loading more choices… You can select available values. Choice counts are still updating."
+            : "Loading choices for vehicles in the selected projects…"}</p>}
+          <div className="characteristics-grid" aria-busy={characteristicsLoading}>
             {CHARACTERISTIC_FIELDS.map(field => <FilterMenu key={field} label={CHARACTERISTIC_LABELS[field]}
               options={characteristicOptions?.[field] ?? NO_OPTIONS} selected={filters.characteristics?.[field] ?? []}
-              loading={!characteristicOptions && !characteristicError}
+              loading={characteristicsLoading}
               onChange={values => {
                 setFilters(previous => ({ ...previous, characteristics: { ...previous.characteristics, [field]: values } }));
                 setReviewingDrafts(false);

@@ -7,6 +7,7 @@ import {
   loadVehiclesForPage, searchVehicleKeys, VEHICLE_FIELDS, IDENTIFIER_LABELS, vehicleIdentifierText,
   type VehicleRecord, type VehicleSource,
   CHARACTERISTIC_FIELDS, buildCharacteristicFilter, loadCharacteristicOptions,
+  CHOICE_PAGE_SIZE, CHOICE_CONCURRENCY, CHOICE_CACHE_TTL_MS, createCharacteristicOptionsLoader,
   type CommissioningDates, type CommissioningRow, type ProjectRecord, type PopulationCondition, type PopulationSource,
 } from "../src/services/commissioning.ts";
 
@@ -586,7 +587,8 @@ test("characteristic choices cover all selected-project pages, count distinct ve
   assert.deepEqual(options.energy, [{ value: "BEV", count: 31 }, { value: "MHEV", count: 30 }]);
   assert.deepEqual(options.aee, [{ value: "", count: 61 }]);
   assert.equal(Object.keys(options).length, 9);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].options.$pageSize, CHOICE_PAGE_SIZE);
   assert.deepEqual(calls[0].options.$select, ["title", ...CHARACTERISTIC_FIELDS]);
   const otherProject = await loadCharacteristicOptions(projects, vehicles, ["B"], signal());
   assert.deepEqual(otherProject.energy, [{ value: "ICE", count: 1 }]);
@@ -601,4 +603,115 @@ test("characteristic option loads surface failures, reject repeated cursors and 
   const controller = new AbortController();
   const obsolete = { async fetchPage() { controller.abort(); return { data: [] }; } } as unknown as PopulationSource;
   await assert.rejects(loadCharacteristicOptions(obsolete, searchableVehicles([], []), [], controller.signal), { name: "AbortError" });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+test("choice lookups overlap within the concurrency bound, publish progress and reduce 1000-row request count", async () => {
+  const associationCalls: QueryCall[] = [];
+  const vehicleCalls: QueryCall[] = [];
+  const count = 1000;
+  const projects = mockSource(Array.from({ length: count }, (_, index) => ({ $primaryKey: `p-${index}`, pkLink: `v-${index}` })), associationCalls);
+  const baseVehicles = searchableVehicles(Array.from({ length: count }, (_, index) => ({ title: `v-${index}`, energy: "BEV" })), vehicleCalls);
+  const gates: ReturnType<typeof deferred<void>>[] = [];
+  const started = deferred<void>();
+  const progressed = deferred<void>();
+  const snapshots: number[] = [];
+  let active = 0;
+  let peak = 0;
+  let releaseAll = false;
+  const vehicles = { where(condition: PopulationCondition) {
+    const matching = baseVehicles.where(condition);
+    return { async fetchPage(options: MockOptions) {
+      const gate = deferred<void>();
+      gates.push(gate);
+      active++;
+      peak = Math.max(peak, active);
+      if (active === CHOICE_CONCURRENCY) started.resolve();
+      try {
+        if (!releaseAll) await gate.promise;
+        return await matching.fetchPage(options);
+      } finally { active--; }
+    } };
+  } } as unknown as VehicleSource;
+  const loading = loadCharacteristicOptions(projects, vehicles, [], signal(), value => {
+    snapshots.push(value.energy[0].count);
+    progressed.resolve();
+  });
+  await started.promise;
+  assert.equal(associationCalls.length, CHOICE_CONCURRENCY);
+  gates[1].resolve(); // Complete out of order while other batches are still pending.
+  await progressed.promise;
+  assert.equal(snapshots[0], CHOICE_PAGE_SIZE);
+  releaseAll = true;
+  for (const gate of gates) gate.resolve();
+  const result = await loading;
+  assert.equal(peak, CHOICE_CONCURRENCY);
+  assert.equal(active, 0);
+  assert.deepEqual(result.energy, [{ value: "BEV", count }]);
+  assert.equal(snapshots.at(-1), count);
+  assert.equal(associationCalls.length, Math.ceil(count / CHOICE_PAGE_SIZE));
+  assert.equal(vehicleCalls.length, Math.ceil(count / CHOICE_PAGE_SIZE));
+  assert.ok(associationCalls.length + vehicleCalls.length < 2 * Math.ceil(count / PAGE_SIZE));
+});
+
+test("completed choice cache reuses reordered projects and isolates scopes, expires, and refreshes", async () => {
+  let now = 0;
+  const loader = createCharacteristicOptionsLoader(() => now);
+  const calls: QueryCall[] = [];
+  const records = [{ $primaryKey: "p", pkLink: "v", projectConecned: "A" }];
+  const vehicleRecords = [{ title: "v", energy: "BEV" }];
+  const projects = mockSource(records, calls);
+  const vehicles = searchableVehicles(vehicleRecords, []);
+  const first = await loader.load(projects, vehicles, ["A", "B"], signal());
+  const requestCount = calls.length;
+  assert.equal(await loader.load(projects, vehicles, ["B", "A"], signal()), first);
+  assert.equal(calls.length, requestCount);
+  await loader.load(projects, vehicles, ["A"], signal());
+  assert.equal(calls.length, requestCount + 1);
+  await loader.load(mockSource(records, calls), vehicles, ["A", "B"], signal());
+  assert.equal(calls.length, requestCount + 2);
+  await loader.load(projects, searchableVehicles(vehicleRecords, []), ["A", "B"], signal());
+  assert.equal(calls.length, requestCount + 3);
+  loader.invalidate(projects, vehicles, ["B", "A"]);
+  await loader.load(projects, vehicles, ["A", "B"], signal());
+  assert.equal(calls.length, requestCount + 4);
+  now += CHOICE_CACHE_TTL_MS;
+  await loader.load(projects, vehicles, ["A", "B"], signal());
+  assert.equal(calls.length, requestCount + 5);
+});
+
+test("partial, failed and cancelled choice loads are never cached or published after cancellation", async () => {
+  const loader = createCharacteristicOptionsLoader();
+  const calls: QueryCall[] = [];
+  const projects = mockSource([{ $primaryKey: "p", pkLink: "v" }], calls);
+  const vehicles = searchableVehicles([{ title: "v", energy: "BEV" }], []);
+  const controller = new AbortController();
+  let progressCount = 0;
+  await assert.rejects(loader.load(projects, vehicles, [], controller.signal, () => {
+    progressCount++; controller.abort();
+  }), { name: "AbortError" });
+  assert.equal(progressCount, 1);
+  const complete = await loader.load(projects, vehicles, [], signal());
+  assert.deepEqual(complete.energy, [{ value: "BEV", count: 1 }]);
+  assert.equal(calls.length, 2);
+  const denied = { where() { return { async fetchPage() { throw new Error("Failed lookup"); } }; } } as unknown as VehicleSource;
+  await assert.rejects(loader.load(projects, denied, [], signal()), /Failed lookup/);
+  await assert.rejects(loader.load(projects, denied, [], signal()), /Failed lookup/);
+  assert.equal(calls.length, 4);
+  const gate = deferred<void>();
+  const started = deferred<void>();
+  const lateVehicles = { where() { return { async fetchPage() {
+    started.resolve(); await gate.promise; return { data: [{ title: "v", energy: "late" }] };
+  } }; } } as unknown as VehicleSource;
+  const lateController = new AbortController();
+  const lateLoad = loader.load(projects, lateVehicles, [], lateController.signal, () => { progressCount++; });
+  await started.promise;
+  lateController.abort(); gate.resolve();
+  await assert.rejects(lateLoad, { name: "AbortError" });
+  assert.equal(progressCount, 1);
 });
