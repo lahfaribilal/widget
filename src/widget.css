@@ -58,6 +58,18 @@ html, body, #root { margin: 0; min-height: 100%; }
 .filter-menu > summary::-webkit-details-marker, .assessment-rules > summary::-webkit-details-marker { display: none; }
 .chevron { display: inline-block; width: 6px; height: 6px; border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor; transform: rotate(45deg); flex-shrink: 0; margin: 0 3px 3px; }
 .filter-menu[open] > summary { border-color: var(--accent); }
+.characteristics-trigger > button { width: 100%; min-height: 37px; padding: 8px 11px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid var(--line); border-radius: 4px; background: var(--paper); font-size: 12px; text-align: left; }
+.characteristics-trigger > button[aria-expanded="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.characteristics-trigger > button[aria-expanded="true"] .chevron { transform: rotate(225deg); margin-top: 4px; }
+.characteristics-panel { padding: 18px; margin: -7px 0 19px; border: 1px solid var(--line); border-top: 3px solid var(--accent); border-radius: 6px; background: var(--paper); }
+.characteristics-heading, .characteristics-footer { display: flex; justify-content: space-between; align-items: center; gap: 16px; flex-wrap: wrap; }
+.characteristics-heading h2 { font-size: 14px; font-weight: 600; margin: 0; }
+.characteristics-heading p { font-size: 12px; color: var(--secondary); margin: 3px 0 0; }
+.characteristics-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px 22px; margin: 18px 0; }
+.characteristics-footer { border-top: 1px solid var(--line); padding-top: 12px; }
+.characteristics-note { color: var(--secondary); font-size: 11px; }
+@media (max-width: 1000px) { .characteristics-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .characteristics-grid { grid-template-columns: minmax(0, 1fr); } }
 .filter-options, .rules-popover { position: absolute; z-index: 20; border: 1px solid var(--line); background: var(--paper); box-shadow: 0 10px 30px #20394018; border-radius: 6px; }
 .filter-options { min-width: 100%; width: max-content; max-width: 350px; max-height: 340px; overflow: auto; top: calc(100% + 6px); padding: 8px; }
 .filter-options label { display: flex; align-items: center; gap: 8px; padding: 7px 6px; font-size: 12px; cursor: pointer; }

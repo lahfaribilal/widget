@@ -6,6 +6,7 @@ import {
   buildPopulationFilter, loadPopulationPage, loadPopulationOptions, loadPopulationCounts, normalizeProjectPage, populationFilterKey, validateDates,
   loadVehiclesForPage, searchVehicleKeys, VEHICLE_FIELDS, IDENTIFIER_LABELS, vehicleIdentifierText,
   type VehicleRecord, type VehicleSource,
+  CHARACTERISTIC_FIELDS, buildCharacteristicFilter, loadCharacteristicOptions,
   type CommissioningDates, type CommissioningRow, type ProjectRecord, type PopulationCondition, type PopulationSource,
 } from "../src/services/commissioning.ts";
 
@@ -504,4 +505,100 @@ test("business search handles whitespace, repeated cursors, cancellation and fai
   const filters = { ...EMPTY_FILTERS, search: "term" };
   await assert.rejects(loadPopulationPage(source, filters, undefined, signal(), denied), /Search denied/);
   await assert.rejects(loadPopulationCounts(source, filters, signal(), denied), /Search denied/);
+});
+
+test("all nine confirmed characteristic properties exist as strings in the vehicle schema", () => {
+  const schema = JSON.parse(readFileSync(new URL("../../docs/vehicle-management-main/schema.json", import.meta.url), "utf8"));
+  assert.equal(CHARACTERISTIC_FIELDS.length, 9);
+  for (const field of CHARACTERISTIC_FIELDS) assert.ok(schema.properties.some((property: { apiName: string; type: string }) => property.apiName === field && property.type === "String"));
+});
+
+test("characteristic selections combine values with OR, fields with AND, and null with empty", () => {
+  const condition = buildCharacteristicFilter({ energy: ["BEV", "MHEV"], aee: [""] }) as PopulationCondition;
+  assert.equal(matches({ $primaryKey: "a", ...{ energy: "BEV", aee: null } }, condition), true);
+  assert.equal(matches({ $primaryKey: "b", ...{ energy: "MHEV", aee: "" } }, condition), true);
+  assert.equal(matches({ $primaryKey: "c", ...{ energy: "ICE", aee: "" } }, condition), false);
+  assert.equal(matches({ $primaryKey: "d", ...{ energy: "BEV", aee: "Other" } }, condition), false);
+  assert.equal(buildCharacteristicFilter({ energy: [] }), undefined);
+  assert.equal(populationFilterKey({ ...EMPTY_FILTERS, characteristics: { energy: ["MHEV", "BEV"], aee: ["A"] } }),
+    populationFilterKey({ ...EMPTY_FILTERS, characteristics: { aee: ["A"], energy: ["BEV", "MHEV"] } }));
+  assert.notEqual(populationFilterKey(EMPTY_FILTERS), populationFilterKey({ ...EMPTY_FILTERS, characteristics: { energy: ["BEV"] } }));
+  assert.equal(populationFilterKey(EMPTY_FILTERS), populationFilterKey({ ...EMPTY_FILTERS, characteristics: { energy: [] } }));
+});
+
+test("characteristics intersect business search and association VIN search, existing filters, and totals", async () => {
+  const projects = mockSource([
+    { $primaryKey: "own-vin", pkLink: "v1", vin: "FIND-OWN", projectConecned: "A", status: "Ready" },
+    { $primaryKey: "mother-title", pkLink: "v2", projectConecned: "A", status: "Ready" },
+    { $primaryKey: "wrong-energy", pkLink: "v3", vin: "FIND-OWN", projectConecned: "A", status: "Ready" },
+    { $primaryKey: "wrong-program", pkLink: "v4", vin: "FIND-OWN", projectConecned: "A", status: "Ready" },
+    { $primaryKey: "wrong-project", pkLink: "v1", vin: "FIND-OWN", projectConecned: "B", status: "Ready" },
+    { $primaryKey: "completed", pkLink: "v1", vin: "FIND-OWN", projectConecned: "A", status: "Ready", comOutReal: "2026-12-01" },
+    { $primaryKey: "wrong-status", pkLink: "v1", vin: "FIND-OWN", projectConecned: "A", status: "Other" },
+    { $primaryKey: "unlinked", vin: "FIND-OWN", projectConecned: "A", status: "Ready" },
+  ], []);
+  const vehicles = searchableVehicles([
+    { title: "v1", energy: "BEV", program: "P1", vin: "OTHER" },
+    { title: "v2", energy: "MHEV", program: "P1", title_: "FIND-TITLE" },
+    { title: "v3", energy: "ICE", program: "P1" },
+    { title: "v4", energy: "BEV", program: "P2" },
+  ], []);
+  const filters = { search: "FIND", projects: ["A"], statuses: ["Ready"], unfinishedOnly: true, characteristics: { energy: ["BEV", "MHEV"], program: ["P1"] } };
+  const page = await loadPopulationPage(projects, filters, undefined, signal(), vehicles);
+  assert.deepEqual(page.rows.map(item => item.key), ["own-vin", "mother-title"]);
+  assert.deepEqual(await loadPopulationCounts(projects, filters, signal(), vehicles), { associations: 2, vehicles: 2 });
+  const drafts = editDateDraft(new Map(), page.rows[0], "comInReal", today);
+  const narrower = await loadPopulationPage(projects, { ...filters, characteristics: { energy: ["MHEV"] } }, undefined, signal(), vehicles);
+  assert.deepEqual(narrower.rows.map(item => item.key), ["mother-title"]);
+  assert.equal(drafts.get("own-vin")?.dates.comInReal, today);
+});
+
+test("characteristic matching spans every vehicle page and excludes all rows when no vehicles match", async () => {
+  const records = population();
+  const projects = mockSource(records, []);
+  const vehicles = searchableVehicles(Array.from({ length: 60 }, (_, index) => ({ title: `vehicle-${index}`, energy: "BEV" })), []);
+  const filters = { ...EMPTY_FILTERS, characteristics: { energy: ["BEV"] } };
+  const first = await loadPopulationPage(projects, filters, undefined, signal(), vehicles);
+  const second = await loadPopulationPage(projects, filters, first.nextPageToken, signal(), vehicles);
+  assert.equal(first.rows.length, 50);
+  assert.equal(second.rows[0].key, "project-50");
+  assert.deepEqual(await loadPopulationCounts(projects, filters, signal(), vehicles), { associations: 120, vehicles: 60 });
+  const emptyFilters = { ...filters, characteristics: { energy: ["ICE"] } };
+  const missingAndEmpty = mockSource([{ $primaryKey: "null" }, { $primaryKey: "empty", pkLink: "" }], []);
+  assert.equal((await loadPopulationPage(missingAndEmpty, emptyFilters, undefined, signal(), vehicles)).rows.length, 0);
+  assert.deepEqual(await loadPopulationCounts(projects, emptyFilters, signal(), vehicles), { associations: 0, vehicles: 0 });
+  await assert.rejects(loadPopulationPage(projects, filters, undefined, signal()), /connected vehicle source/);
+});
+
+test("characteristic choices cover all selected-project pages, count distinct vehicles, and merge missing values", async () => {
+  const projects = mockSource([
+    ...Array.from({ length: 61 }, (_, index) => ({ $primaryKey: `p-${index}`, pkLink: `v-${index}`, projectConecned: "A" })),
+    { $primaryKey: "duplicate", pkLink: "v-0", projectConecned: "A" },
+    { $primaryKey: "outside", pkLink: "outside", projectConecned: "B" },
+    { $primaryKey: "unavailable", pkLink: "unavailable", projectConecned: "A" },
+  ], []);
+  const calls: QueryCall[] = [];
+  const vehicles = searchableVehicles([
+    ...Array.from({ length: 61 }, (_, index) => ({ title: `v-${index}`, energy: index % 2 ? "MHEV" : "BEV", aee: index % 2 ? "" : null })),
+    { title: "outside", energy: "ICE" },
+  ], calls);
+  const options = await loadCharacteristicOptions(projects, vehicles, ["A"], signal());
+  assert.deepEqual(options.energy, [{ value: "BEV", count: 31 }, { value: "MHEV", count: 30 }]);
+  assert.deepEqual(options.aee, [{ value: "", count: 61 }]);
+  assert.equal(Object.keys(options).length, 9);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].options.$select, ["title", ...CHARACTERISTIC_FIELDS]);
+  const otherProject = await loadCharacteristicOptions(projects, vehicles, ["B"], signal());
+  assert.deepEqual(otherProject.energy, [{ value: "ICE", count: 1 }]);
+});
+
+test("characteristic option loads surface failures, reject repeated cursors and discard obsolete responses", async () => {
+  const source = mockSource([{ $primaryKey: "p", pkLink: "v" }], []);
+  const denied = { where() { return { async fetchPage() { throw new Error("Choices denied"); } }; } } as unknown as VehicleSource;
+  await assert.rejects(loadCharacteristicOptions(source, denied, [], signal()), /Choices denied/);
+  const repeated = { async fetchPage() { return { data: [], nextPageToken: "repeat" }; } } as unknown as PopulationSource;
+  await assert.rejects(loadCharacteristicOptions(repeated, searchableVehicles([], []), [], signal()), /repeated page token/);
+  const controller = new AbortController();
+  const obsolete = { async fetchPage() { controller.abort(); return { data: [] }; } } as unknown as PopulationSource;
+  await assert.rejects(loadCharacteristicOptions(obsolete, searchableVehicles([], []), [], controller.signal), { name: "AbortError" });
 });

@@ -6,8 +6,17 @@ const FACET_LIMIT = 10_000;
 export type PopulationSource = ObjectSet<VehicleManagementByProjectTable1>;
 export type VehicleSource = ObjectSet<VmVehicleManagementMain>;
 export const VEHICLE_FIELDS = ["title", "title_", "vin", "vehicleId", "contremarque"] as const;
+export const CHARACTERISTIC_LABELS = {
+  energy: "Energy", silh: "Model / silhouette", step: "Build step", powertrain: "Powertrain",
+  drivetrain: "Transmission / drivetrain", aee: "E/E architecture", program: "Program",
+  plateform: "Platform", regulation: "Regulation",
+} as const;
+export type CharacteristicField = keyof typeof CHARACTERISTIC_LABELS;
+export const CHARACTERISTIC_FIELDS = Object.keys(CHARACTERISTIC_LABELS) as CharacteristicField[];
+export type CharacteristicSelections = Partial<Record<CharacteristicField, string[]>>;
+export type CharacteristicOptions = Record<CharacteristicField, FilterOption[]>;
 
-export interface VehicleRecord {
+export interface VehicleRecord extends Partial<Record<CharacteristicField, string | null>> {
   title?: string | null;
   title_?: string | null;
   vin?: string | null;
@@ -108,10 +117,11 @@ export interface PopulationFilters {
   projects: string[];
   statuses: string[];
   unfinishedOnly: boolean;
+  characteristics?: CharacteristicSelections;
 }
 
 export const EMPTY_FILTERS: PopulationFilters = {
-  search: "", projects: [], statuses: [], unfinishedOnly: false,
+  search: "", projects: [], statuses: [], unfinishedOnly: false, characteristics: {},
 };
 
 const DAY_MS = 86_400_000;
@@ -248,12 +258,27 @@ export type PopulationCondition =
   | { $and: PopulationCondition[] }
   | { $or: PopulationCondition[] };
 
+type VehicleCondition = Partial<Record<CharacteristicField, StringCondition>>
+  | { $and: VehicleCondition[] } | { $or: VehicleCondition[] };
+
+export function buildCharacteristicFilter(selections: CharacteristicSelections = {}): VehicleCondition | undefined {
+  const fields: VehicleCondition[] = [];
+  for (const field of CHARACTERISTIC_FIELDS) {
+    const values = selections[field];
+    if (values?.length) fields.push({ $or: values.flatMap<VehicleCondition>(value => value
+      ? [{ [field]: { $eq: value } }]
+      : [{ [field]: { $isNull: true } }, { [field]: { $eq: "" } }]) });
+  }
+  return fields.length ? { $and: fields } : undefined;
+}
+
 export function populationFilterKey(filters: PopulationFilters): string {
   return JSON.stringify([
     filters.search.trim().toLowerCase(),
     [...filters.projects].sort(),
     [...filters.statuses].sort(),
     filters.unfinishedOnly,
+    CHARACTERISTIC_FIELDS.map(field => [...(filters.characteristics?.[field] ?? [])].sort()),
   ]);
 }
 
@@ -310,7 +335,29 @@ async function filteredPopulation(
   const keys = vehicles && filters.search.trim() ? await searchVehicleKeys(vehicles, filters.search, signal) : [];
   signal.throwIfAborted();
   const condition = buildPopulationFilter(filters, keys);
-  return condition ? source.where(condition) : source;
+  const population = condition ? source.where(condition) : source;
+  const characteristics = buildCharacteristicFilter(filters.characteristics);
+  if (!characteristics) return population;
+  if (!vehicles) throw new Error("Vehicle characteristics require a connected vehicle source.");
+  const matching = vehicles.where(characteristics);
+  const vehicleKeys = new Set<string>();
+  let cursor: string | undefined;
+  const seenCursors = new Set<string>();
+  do {
+    signal.throwIfAborted();
+    const page = await matching.fetchPage({ $select: ["title"], $pageSize: PAGE_SIZE, $nextPageToken: cursor, $snapshot: true });
+    signal.throwIfAborted();
+    for (const vehicle of page.data) if (vehicle.title) vehicleKeys.add(vehicle.title);
+    cursor = page.nextPageToken;
+    if (cursor && seenCursors.has(cursor)) throw new Error("Vehicle characteristics returned a repeated page token. Reload the results.");
+    if (cursor) seenCursors.add(cursor);
+  } while (cursor);
+  // Contradictory equality predicates safely represent an empty match set.
+  const matches: PopulationCondition = vehicleKeys.size
+    ? { $or: [...vehicleKeys].map(key => ({ pkLink: { $eq: key } })) }
+    : { $and: [{ pkLink: { $eq: "" } }, { pkLink: { $eq: "no-matching-vehicle" } }] };
+  // Keep all conditions in one where call; callers need not depend on where-merging semantics.
+  return source.where(condition ? { $and: [condition, matches] } : matches);
 }
 
 export function normalizeProjectPage(page: ProjectPage, vehicles: ReadonlyMap<string, VehicleRecord> = new Map()): CommissioningPage {
@@ -343,6 +390,7 @@ export function normalizeProjectPage(page: ProjectPage, vehicles: ReadonlyMap<st
 /** Property-based join: pkLink equals the vehicle's title; no SDK link is required. */
 export async function loadVehiclesForPage(
   source: VehicleSource, records: readonly ProjectRecord[], signal: AbortSignal,
+  fields: readonly (typeof VEHICLE_FIELDS[number] | CharacteristicField)[] = VEHICLE_FIELDS,
 ): Promise<Map<string, VehicleRecord>> {
   signal.throwIfAborted();
   const keys = [...new Set(records.map(record => record.pkLink).filter((key): key is string => Boolean(key)))];
@@ -355,7 +403,7 @@ export async function loadVehiclesForPage(
   do {
     signal.throwIfAborted();
     const page = await matching.fetchPage({
-      $select: [...VEHICLE_FIELDS], $pageSize: PAGE_SIZE, $nextPageToken: cursor, $snapshot: true,
+      $select: [...fields], $pageSize: PAGE_SIZE, $nextPageToken: cursor, $snapshot: true,
     });
     signal.throwIfAborted();
     for (const vehicle of page.data) {
@@ -368,6 +416,39 @@ export async function loadVehiclesForPage(
     if (cursor) seenCursors.add(cursor);
   } while (cursor);
   return vehicles;
+}
+
+/** Choices use distinct linked vehicles in the bound population and selected projects, as in the mockup. */
+export async function loadCharacteristicOptions(
+  source: PopulationSource, vehicles: VehicleSource, projects: string[], signal: AbortSignal,
+): Promise<CharacteristicOptions> {
+  const counts = Object.fromEntries(CHARACTERISTIC_FIELDS.map(field => [field, new Map<string, number>()])) as Record<CharacteristicField, Map<string, number>>;
+  const condition = buildPopulationFilter({ ...EMPTY_FILTERS, projects });
+  const population = condition ? source.where(condition) : source;
+  const seenVehicles = new Set<string>();
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    signal.throwIfAborted();
+    const page = await population.fetchPage({ $select: ["pkLink"], $pageSize: PAGE_SIZE, $nextPageToken: cursor, $snapshot: true });
+    signal.throwIfAborted();
+    const unique = page.data.filter(record => {
+      if (!record.pkLink || seenVehicles.has(record.pkLink)) return false;
+      seenVehicles.add(record.pkLink);
+      return true;
+    });
+    const matches = await loadVehiclesForPage(vehicles, unique, signal, ["title", ...CHARACTERISTIC_FIELDS]);
+    for (const vehicle of matches.values()) for (const field of CHARACTERISTIC_FIELDS) {
+      const value = vehicle[field] ?? "";
+      counts[field].set(value, (counts[field].get(value) ?? 0) + 1);
+    }
+    cursor = page.nextPageToken;
+    if (cursor && seenCursors.has(cursor)) throw new Error("Characteristic choices returned a repeated page token. Retry choices.");
+    if (cursor) seenCursors.add(cursor);
+  } while (cursor);
+  return Object.fromEntries(CHARACTERISTIC_FIELDS.map(field => [field,
+    [...counts[field]].map(([value, count]) => ({ value, count })).sort((a, b) => a.value.localeCompare(b.value)),
+  ])) as CharacteristicOptions;
 }
 
 /** Fetch one requested page. Subsequent pages require explicit navigation. */

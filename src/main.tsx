@@ -8,6 +8,7 @@ import {
   DATE_LABELS, EMPTY_FILTERS, PAGE_SIZE, assessCommissioning, changedDates, dateFromDay,
   dayNumber, editDateDraft, formatDate, loadPopulationPage, loadPopulationOptions,
   loadPopulationCounts, localToday, populationFilterKey, IDENTIFIER_LABELS, vehicleIdentifierText,
+  CHARACTERISTIC_FIELDS, CHARACTERISTIC_LABELS, loadCharacteristicOptions, type CharacteristicOptions,
   validateDates, type CommissioningDates, type CommissioningRow, type DateDraft,
   type DateField, type FilterOption, type PopulationFilters, type PopulationSource,
   type PopulationCounts, type PopulationOptions, type VehicleSource, type VehicleIdentifier,
@@ -208,6 +209,14 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
   }>({ error: "" });
   const [optionsRetry, setOptionsRetry] = useState(0);
   const [countsRetry, setCountsRetry] = useState(0);
+  const [characteristicsOpen, setCharacteristicsOpen] = useState(false);
+  const [characteristicsRetry, setCharacteristicsRetry] = useState(0);
+  const [characteristicsState, setCharacteristicsState] = useState<{
+    source?: PopulationSource; vehicles?: VehicleSource; projectsKey?: string; value?: CharacteristicOptions; error: string;
+  }>({ error: "" });
+  const characteristicPanelId = useId();
+  const characteristicButton = useRef<HTMLButtonElement>(null);
+  const projectsKey = JSON.stringify([...filters.projects].sort());
   const [identifier, setIdentifier] = useState<VehicleIdentifier>("vin");
   const [expanded, setExpanded] = useState(new Set<string>());
   const [reviewingDrafts, setReviewingDrafts] = useState(false);
@@ -264,6 +273,23 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
   }, [source, optionsRetry]);
 
   useEffect(() => {
+    if (!characteristicsOpen) return;
+    const controller = new AbortController();
+    const scope = { source, vehicles: vehicleSource, projectsKey };
+    setCharacteristicsState({ ...scope, error: "" });
+    if (!source || !vehicleSource) {
+      setCharacteristicsState({ ...scope, error: "Waiting for the vehicle population connection." });
+      return () => controller.abort();
+    }
+    loadCharacteristicOptions(source, vehicleSource, JSON.parse(projectsKey) as string[], controller.signal).then(value => {
+      if (!controller.signal.aborted) setCharacteristicsState({ ...scope, value, error: "" });
+    }).catch(error => {
+      if (!controller.signal.aborted) setCharacteristicsState({ ...scope, error: error instanceof Error ? error.message : "Characteristic choices could not be loaded." });
+    });
+    return () => controller.abort();
+  }, [source, vehicleSource, projectsKey, characteristicsOpen, characteristicsRetry]);
+
+  useEffect(() => {
     const controller = new AbortController();
     const countSource = request.source;
     const countFilters = request.filters;
@@ -311,6 +337,10 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
   const currentCounts = countsState.source === source && countsState.filters === request.filters && !filtersPending;
   const totals = currentCounts ? countsState.value : undefined;
   const countsError = currentCounts ? countsState.error : "";
+  const currentCharacteristics = characteristicsState.source === source && characteristicsState.vehicles === vehicleSource && characteristicsState.projectsKey === projectsKey;
+  const characteristicOptions = currentCharacteristics ? characteristicsState.value : undefined;
+  const characteristicError = currentCharacteristics ? characteristicsState.error : "";
+  const characteristicCount = CHARACTERISTIC_FIELDS.reduce((sum, field) => sum + (filters.characteristics?.[field]?.length ?? 0), 0);
   const pageIndex = reviewingDrafts ? reviewPage : request.index;
   const canPrevious = pageIndex > 0 && (reviewingDrafts || !loading);
   const canNext = reviewingDrafts
@@ -349,6 +379,11 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
     setReviewingDrafts(false);
   }
 
+  function closeCharacteristics() {
+    setCharacteristicsOpen(false);
+    characteristicButton.current?.focus();
+  }
+
   return (
     <div className="commissioning-widget" ref={root}>
       <main>
@@ -366,10 +401,43 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
             <input type="search" placeholder="Search VIN, Vehicle ID, Contremarque or Title prefix" value={filters.search}
               onChange={event => { setFilters(previous => ({ ...previous, search: event.target.value })); setReviewingDrafts(false); }} />
           </label>
+          <div className="filter-field characteristics-trigger">
+            <span className="field-label">Vehicle characteristics</span>
+            <button type="button" ref={characteristicButton} aria-expanded={characteristicsOpen} aria-controls={characteristicPanelId}
+              onClick={() => setCharacteristicsOpen(value => !value)}>
+              <span>{characteristicCount ? `${characteristicCount} selected values` : "All characteristics"}</span><span className="chevron" aria-hidden="true" />
+            </button>
+          </div>
           <button type="button" className="text-button reset-filters" onClick={() => { setFilters({ ...EMPTY_FILTERS }); setReviewingDrafts(false); }}>Reset filters</button>
         </section>
 
-        {(filters.projects.length > 0 || filters.statuses.length > 0) && <div className="filter-chips">
+        {characteristicsOpen && <section id={characteristicPanelId} className="characteristics-panel" aria-label="Vehicle characteristics"
+          onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); closeCharacteristics(); } }}>
+          <div className="characteristics-heading">
+            <div><h2>Vehicle characteristics</h2><p>Choose any values within a field. Different fields must all match.</p></div>
+            <button type="button" className="text-button" onClick={closeCharacteristics}>Done</button>
+          </div>
+          {characteristicError ? <div className="query-feedback" role="status">Characteristic choices could not be loaded. <span>{characteristicError}</span>
+            <button type="button" className="text-button" onClick={() => setCharacteristicsRetry(value => value + 1)}>Retry choices</button>
+          </div> : !characteristicOptions && <p className="characteristics-note" role="status">Loading choices for vehicles in the selected projects…</p>}
+          <div className="characteristics-grid" aria-busy={!characteristicOptions && !characteristicError}>
+            {CHARACTERISTIC_FIELDS.map(field => <FilterMenu key={field} label={CHARACTERISTIC_LABELS[field]}
+              options={characteristicOptions?.[field] ?? NO_OPTIONS} selected={filters.characteristics?.[field] ?? []}
+              loading={!characteristicOptions && !characteristicError}
+              onChange={values => {
+                setFilters(previous => ({ ...previous, characteristics: { ...previous.characteristics, [field]: values } }));
+                setReviewingDrafts(false);
+              }} />)}
+          </div>
+          <div className="characteristics-footer">
+            <span className="characteristics-note">{totals ? `${totals.vehicles.toLocaleString()} matching vehicles · ${totals.associations.toLocaleString()} project follow-ups` : countsError ? "Matching totals unavailable" : "Updating matching population…"}<br />Choice counts show vehicles in the selected projects.</span>
+            <button type="button" className="text-button" disabled={!characteristicCount} onClick={() => {
+              setFilters(previous => ({ ...previous, characteristics: {} })); setReviewingDrafts(false);
+            }}>Reset characteristics</button>
+          </div>
+        </section>}
+
+        {(filters.projects.length > 0 || filters.statuses.length > 0 || characteristicCount > 0) && <div className="filter-chips">
           {(["projects", "statuses"] as const).flatMap(field => filters[field].map(value => (
             <button type="button" key={`${field}-${value}`} onClick={() => {
               setFilters(previous => ({ ...previous, [field]: previous[field].filter(item => item !== value) }));
@@ -378,6 +446,13 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
               aria-label={`Remove ${field} filter ${value || "Not specified"}`}>
               {value || "Not specified"}<span aria-hidden="true">×</span>
             </button>
+          )))}
+          {CHARACTERISTIC_FIELDS.flatMap(field => (filters.characteristics?.[field] ?? []).map(value => (
+            <button type="button" key={`characteristic-${field}-${value}`} aria-label={`Remove ${CHARACTERISTIC_LABELS[field]} filter ${value || "Not specified"}`}
+              onClick={() => {
+                setFilters(previous => ({ ...previous, characteristics: { ...previous.characteristics, [field]: previous.characteristics?.[field]?.filter(item => item !== value) ?? [] } }));
+                setReviewingDrafts(false);
+              }}>{CHARACTERISTIC_LABELS[field]}: {value || "Not specified"}<span aria-hidden="true">×</span></button>
           )))}
         </div>}
 
