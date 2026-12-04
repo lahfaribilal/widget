@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import { VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
+import { HiddenVehicleManagementDropdownMapping, updateVehicleCommissioning, VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
 import { FoundryWidget, useFoundryWidgetContext } from "@osdk/widget.client-react";
 import MainConfig from "./main.config.js";
 import { client } from "./client.js";
@@ -255,18 +255,11 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
     if (!editorOpen) return;
     const controller = new AbortController();
     setStatusChoices({ values: [], loading: true, error: "" });
-    async function loadChoices() {
-      let catalogue = statusSource;
-      if (!catalogue) {
-        const sdk = await import("@custom-widget/sdk");
-        if (!sdk.HiddenVehicleManagementDropdownMapping) {
-          throw new Error("HiddenVehicleManagementDropdownMapping is missing from the generated SDK. Add the object to the SDK and regenerate it.");
-        }
-        catalogue = client(sdk.HiddenVehicleManagementDropdownMapping);
-      }
-      return loadStatusChoices(catalogue, controller.signal);
+    if (!statusSource) {
+      setStatusChoices({ values: [], loading: false, error: "Status catalogue is not connected." });
+      return () => controller.abort();
     }
-    loadChoices().then(values => {
+    loadStatusChoices(statusSource, controller.signal).then(values => {
       if (!controller.signal.aborted) setStatusChoices({ values, loading: false, error: values.length ? "" : "No status choices are available." });
     }).catch(error => {
       if (!controller.signal.aborted) setStatusChoices({ values: [], loading: false, error: error instanceof Error ? error.message : "Status choices could not be loaded." });
@@ -498,13 +491,7 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
     setSaveProgress({ completed: 0, total: operations.length });
     try {
       const result = await saveCommissioningChanges(operations,
-        async parameters => {
-          const sdk = await import("@custom-widget/sdk");
-          if (!sdk.updateVehicleCommissioning) {
-            throw new Error("updateVehicleCommissioning is missing from the generated SDK. Add the Action to the SDK and regenerate it.");
-          }
-          return client(sdk.updateVehicleCommissioning).applyAction(parameters, { $returnEdits: true });
-        },
+        parameters => client(updateVehicleCommissioning).applyAction(parameters, { $returnEdits: true }),
         completed => setSaveProgress({ completed, total: operations.length }));
       const savedProjects = new Map(result.succeeded.filter(item => item.kind === "project").map(item => [item.row.key, item.row]));
       const savedComments = new Map(result.succeeded.filter(item => item.kind === "comment").map(item => [item.row.vehicleKey, item.parameters.historic ?? null]));
@@ -820,6 +807,7 @@ function ConnectedCommissioning() {
   const population = parameters.values.population?.objectSet;
   const ready = parameters.state === "loaded" || parameters.state === "reloading";
   const vehicleSource = useMemo(() => client(VmVehicleManagementMain), []);
+  const statusSource = useMemo(() => client(HiddenVehicleManagementDropdownMapping), []);
   const source = useMemo(() => {
     if (!ready) return undefined;
     return population ?? client(VehicleManagementByProjectTable1);
@@ -829,6 +817,7 @@ function ConnectedCommissioning() {
     <CommissioningWidget
       source={source}
       vehicleSource={vehicleSource}
+      statusSource={statusSource}
       todayReference={parameters.values.today}
       hostError={parameters.state === "failed" ? "Workshop parameters could not be loaded. Check the widget bindings." : undefined}
       onOpenVehicle={row => emitEvent("openVehicleProject", {
