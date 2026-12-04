@@ -241,6 +241,38 @@ test("facet counts merge missing and empty values under Not specified", async ()
   assert.deepEqual(options.statuses[0], { value: "", count: 2 });
 });
 
+test("status choice counts use selected projects and association units while project choices remain global", async () => {
+  const calls: QueryCall[] = [];
+  const source = mockSource([
+    { $primaryKey: "a1", pkLink: "shared", projectConecned: "A", status: "Ready" },
+    { $primaryKey: "a2", pkLink: "shared", projectConecned: "A", status: "Ready" },
+    { $primaryKey: "b1", pkLink: "shared", projectConecned: "B", status: "Ready" },
+    { $primaryKey: "b2", projectConecned: "B", status: "Blocked" },
+    { $primaryKey: "missing-project", status: "Unassigned" },
+  ], calls);
+  const selected = await loadPopulationOptions(source, signal(), ["A"]);
+  assert.deepEqual(selected.statuses, [{ value: "Ready", count: 2 }]);
+  assert.deepEqual(selected.projects, [{ value: "", count: 1 }, { value: "A", count: 2 }, { value: "B", count: 2 }]);
+  const both = await loadPopulationOptions(source, signal(), ["A", "B"]);
+  assert.deepEqual(both.statuses, [{ value: "Blocked", count: 1 }, { value: "Ready", count: 3 }]);
+  const unspecified = await loadPopulationOptions(source, signal(), [""]);
+  assert.deepEqual(unspecified.statuses, [{ value: "Unassigned", count: 1 }]);
+  assert.ok(calls.every(call => call.kind === "aggregate"));
+});
+
+test("shared vehicle summary excludes unfinished-only while table totals retain it", async () => {
+  const source = mockSource([
+    { $primaryKey: "ongoing", pkLink: "v1", projectConecned: "A", status: "Ready", vin: "FIND-1" },
+    { $primaryKey: "complete", pkLink: "v2", projectConecned: "A", status: "Ready", vin: "FIND-2", comOutReal: "2026-12-01" },
+    { $primaryKey: "other-project", pkLink: "v3", projectConecned: "B", status: "Ready", vin: "FIND-3" },
+    { $primaryKey: "other-status", pkLink: "v4", projectConecned: "A", status: "Blocked", vin: "FIND-4" },
+    { $primaryKey: "other-search", pkLink: "v5", projectConecned: "A", status: "Ready", vin: "OTHER" },
+  ], []);
+  const filters = { ...EMPTY_FILTERS, projects: ["A"], statuses: ["Ready"], search: "FIND", unfinishedOnly: true };
+  assert.deepEqual(await loadPopulationCounts(source, filters, signal()), { vehicles: 1, associations: 1 });
+  assert.deepEqual(await loadPopulationCounts(source, { ...filters, unfinishedOnly: false }, signal()), { vehicles: 2, associations: 2 });
+});
+
 test("an aggregation failure leaves the first page independently available", async () => {
   const source = {
     async fetchPage() { return { data: [{ $primaryKey: "available" }] }; },

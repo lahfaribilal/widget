@@ -25,19 +25,20 @@ interface WidgetProps {
 
 const NO_OPTIONS: FilterOption[] = [];
 
-function FilterMenu({ label, options, selected, loading, onChange }: {
+function FilterMenu({ label, options, selected, loading, onChange, countUnit }: {
   label: string;
   options: FilterOption[];
   selected: string[];
   loading: boolean;
   onChange: (values: string[]) => void;
+  countUnit?: string;
 }) {
   const [open, setOpen] = useState(false);
   const values = useMemo(() => {
     const available = new Map<string, number | undefined>(options.map(option => [option.value, option.count]));
-    for (const value of selected) if (!available.has(value)) available.set(value, undefined);
+    for (const value of selected) if (!available.has(value)) available.set(value, countUnit ? 0 : undefined);
     return [...available].sort(([a], [b]) => a.localeCompare(b));
-  }, [options, selected]);
+  }, [options, selected, countUnit]);
   return (
     <div className="filter-field">
       <span className="field-label">{label}</span>
@@ -55,9 +56,10 @@ function FilterMenu({ label, options, selected, loading, onChange }: {
                 onChange(event.target.checked ? [...selected, value] : selected.filter(item => item !== value));
               }} />
               <span>{value || "Not specified"}</span>
-              {count !== undefined && <span className="filter-option-count">{count.toLocaleString()}</span>}
+              {countUnit && count !== undefined && <span className="filter-option-count" aria-label={`${count} ${countUnit}`} title={`${count} ${countUnit}`}>{count.toLocaleString()}</span>}
             </label>
           ))}
+          {countUnit && <p>Counts show {countUnit} in the selected projects.</p>}
         </div>}
       </details>
     </div>
@@ -202,9 +204,12 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
   const [request, setRequest] = useState<PageRequest>(() => ({ source, filters, cursors: [undefined], index: 0 }));
   const [pageState, setPageState] = useState<PageState>({ phase: "waiting", rows: [], error: "" });
   const [optionsState, setOptionsState] = useState<{
-    source?: PopulationSource; value?: PopulationOptions; error: string;
+    source?: PopulationSource; projectsKey?: string; value?: PopulationOptions; error: string;
   }>({ error: "" });
   const [countsState, setCountsState] = useState<{
+    source?: PopulationSource; filters?: PopulationFilters; value?: PopulationCounts; error: string;
+  }>({ error: "" });
+  const [sharedCountsState, setSharedCountsState] = useState<{
     source?: PopulationSource; filters?: PopulationFilters; value?: PopulationCounts; error: string;
   }>({ error: "" });
   const [optionsRetry, setOptionsRetry] = useState(0);
@@ -263,15 +268,15 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
 
   useEffect(() => {
     const controller = new AbortController();
-    setOptionsState({ source, error: "" });
+    setOptionsState({ source, projectsKey, error: "" });
     if (!source) return () => controller.abort();
-    loadPopulationOptions(source, controller.signal).then(value => {
-      if (!controller.signal.aborted) setOptionsState({ source, value, error: "" });
+    loadPopulationOptions(source, controller.signal, JSON.parse(projectsKey) as string[]).then(value => {
+      if (!controller.signal.aborted) setOptionsState({ source, projectsKey, value, error: "" });
     }).catch(error => {
-      if (!controller.signal.aborted) setOptionsState({ source, error: error instanceof Error ? error.message : "Filter choices could not be loaded." });
+      if (!controller.signal.aborted) setOptionsState({ source, projectsKey, error: error instanceof Error ? error.message : "Filter choices could not be loaded." });
     });
     return () => controller.abort();
-  }, [source, optionsRetry]);
+  }, [source, optionsRetry, projectsKey]);
 
   useEffect(() => {
     if (!characteristicsOpen) return;
@@ -308,6 +313,21 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
   }, [request.source, request.filters, source, countsRetry, vehicleSource]);
 
   useEffect(() => {
+    // The mockup's shared vehicle summary excludes the commissioning-only unfinished toggle.
+    if (!characteristicsOpen || !request.filters.unfinishedOnly) return;
+    const controller = new AbortController();
+    const scope = { source: request.source, filters: request.filters };
+    setSharedCountsState({ ...scope, error: "" });
+    if (!request.source || request.source !== source) return () => controller.abort();
+    loadPopulationCounts(request.source, { ...request.filters, unfinishedOnly: false }, controller.signal, vehicleSource).then(value => {
+      if (!controller.signal.aborted) setSharedCountsState({ ...scope, value, error: "" });
+    }).catch(error => {
+      if (!controller.signal.aborted) setSharedCountsState({ ...scope, error: error instanceof Error ? error.message : "Matching vehicle total could not be loaded." });
+    });
+    return () => controller.abort();
+  }, [characteristicsOpen, request.source, request.filters, source, countsRetry, vehicleSource]);
+
+  useEffect(() => {
     function closeMenus(event: Event) {
       root.current?.querySelectorAll<HTMLDetailsElement>(".filter-menu[open], .assessment-rules[open]").forEach(menu => {
         if (event instanceof KeyboardEvent ? event.key === "Escape" : !menu.contains(event.target as Node)) menu.open = false;
@@ -342,11 +362,15 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
   const invalidDrafts = validToday ? [...drafts.values()].filter(draft => Object.keys(validateDates(draft.dates, today)).length).length : drafts.size;
   const loading = filtersPending || !currentPage || pageState.phase === "loading" || pageState.phase === "waiting";
   const failure = hostError || (currentPage && !filtersPending ? pageState.error : "");
-  const options = optionsState.source === source ? optionsState.value : undefined;
-  const optionsError = optionsState.source === source ? optionsState.error : "";
+  const currentOptions = optionsState.source === source && optionsState.projectsKey === projectsKey;
+  const options = currentOptions ? optionsState.value : undefined;
+  const optionsError = currentOptions ? optionsState.error : "";
   const currentCounts = countsState.source === source && countsState.filters === request.filters && !filtersPending;
   const totals = currentCounts ? countsState.value : undefined;
   const countsError = currentCounts ? countsState.error : "";
+  const currentSharedCounts = sharedCountsState.source === source && sharedCountsState.filters === request.filters && !filtersPending;
+  const sharedVehicleCount = filters.unfinishedOnly ? (currentSharedCounts ? sharedCountsState.value?.vehicles : undefined) : totals?.vehicles;
+  const sharedCountsError = filters.unfinishedOnly ? (currentSharedCounts ? sharedCountsState.error : "") : countsError;
   const currentCharacteristics = characteristicsState.source === source && characteristicsState.vehicles === vehicleSource && characteristicsState.projectsKey === projectsKey;
   const characteristicOptions = currentCharacteristics ? characteristicsState.value : undefined;
   const characteristicError = currentCharacteristics ? characteristicsState.error : "";
@@ -411,7 +435,7 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
         <section className="population-filters" aria-label="Population filters">
           <FilterMenu label="Projects" options={options?.projects ?? NO_OPTIONS} selected={filters.projects} loading={!options && !optionsError}
             onChange={projects => { setFilters(previous => ({ ...previous, projects })); setReviewingDrafts(false); }} />
-          <FilterMenu label="Statuses" options={options?.statuses ?? NO_OPTIONS} selected={filters.statuses} loading={!options && !optionsError}
+          <FilterMenu label="Statuses" countUnit={options ? "project follow-ups" : undefined} options={options?.statuses ?? NO_OPTIONS} selected={filters.statuses} loading={!options && !optionsError}
             onChange={statuses => { setFilters(previous => ({ ...previous, statuses })); setReviewingDrafts(false); }} />
           <label className="filter-field vehicle-search"><span className="field-label">Vehicle</span>
             <input type="search" placeholder="Search VIN, Vehicle ID, Contremarque or Title prefix" value={filters.search}
@@ -434,10 +458,10 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
               <button type="button" className="text-button" onClick={closeCharacteristics}>Done</button></div>
           </div>
           {characteristicError ? <div className="query-feedback" role="status">Characteristic choices could not be loaded. <span>{characteristicError}</span>
-            {characteristicOptions && <span>Choices and counts shown are incomplete.</span>}
+            {characteristicOptions && <span>Choices shown are incomplete.</span>}
             <button type="button" className="text-button" onClick={refreshCharacteristics}>Retry choices</button>
           </div> : characteristicsLoading && <p className="characteristics-note" role="status">{characteristicOptions
-            ? "Loading more choices… You can select available values. Choice counts are still updating."
+            ? "Loading more choices… You can select available values."
             : "Loading choices for vehicles in the selected projects…"}</p>}
           <div className="characteristics-grid" aria-busy={characteristicsLoading}>
             {CHARACTERISTIC_FIELDS.map(field => <FilterMenu key={field} label={CHARACTERISTIC_LABELS[field]}
@@ -449,7 +473,11 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
               }} />)}
           </div>
           <div className="characteristics-footer">
-            <span className="characteristics-note">{totals ? `${totals.vehicles.toLocaleString()} matching vehicles · ${totals.associations.toLocaleString()} project follow-ups` : countsError ? "Matching totals unavailable" : "Updating matching population…"}<br />Choice counts show vehicles in the selected projects.</span>
+            <span className="characteristics-note" role="status">{sharedVehicleCount !== undefined
+              ? `${sharedVehicleCount.toLocaleString()} vehicles match the shared population filters`
+              : sharedCountsError ? "Matching vehicle total unavailable" : "Counting vehicles matching the shared population filters…"}
+              {sharedCountsError && <button type="button" className="text-button" title={sharedCountsError} onClick={() => setCountsRetry(value => value + 1)}>Retry total</button>}
+            </span>
             <button type="button" className="text-button" disabled={!characteristicCount} onClick={() => {
               setFilters(previous => ({ ...previous, characteristics: {} })); setReviewingDrafts(false);
             }}>Reset characteristics</button>

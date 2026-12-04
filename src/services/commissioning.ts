@@ -547,15 +547,17 @@ function combineOptions(groups: Array<{ value: string | null | undefined; count:
   return [...options].map(([value, count]) => ({ value, count })).sort((a, b) => a.value.localeCompare(b.value));
 }
 
-/** Facets cover the entire bound population and are independent of table pages. */
-export async function loadPopulationOptions(source: PopulationSource, signal: AbortSignal): Promise<PopulationOptions> {
+/** Project choices span the bound population; status counts use selected projects, independent of table pages. */
+export async function loadPopulationOptions(source: PopulationSource, signal: AbortSignal, selectedProjects: string[] = []): Promise<PopulationOptions> {
   signal.throwIfAborted();
+  const condition = buildPopulationFilter({ ...EMPTY_FILTERS, projects: selectedProjects });
+  const statusSource = condition ? source.where(condition) : source;
   const [projects, statuses] = await Promise.all([
     source.aggregate({
       $select: { $count: "unordered" },
       $groupBy: { projectConecned: { $exact: { $limit: FACET_LIMIT, $includeNullValue: true } } },
     }),
-    source.aggregate({
+    statusSource.aggregate({
       $select: { $count: "unordered" },
       $groupBy: { status: { $exact: { $limit: FACET_LIMIT, $includeNullValue: true } } },
     }),
