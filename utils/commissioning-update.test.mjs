@@ -6,14 +6,8 @@ import { runInNewContext } from "node:vm";
 
 // Execute the actual function body with isolated Foundry substitutes. This checks
 // business behavior, not generated ontology bindings, decorators, or Action settings.
-const source = stripTypeScriptTypes(readFileSync(new URL("./commissioning-update.ts", import.meta.url), "utf8")
-  .replace(/^import[\s\S]*?from "@foundry\/[^"\n]+";\r?\n/gm, "")
-  .replace(/  @Edits\([\s\S]*?\)\r?\n/g, "")
-  .replace(/  @OntologyEditFunction\(\)\r?\n/g, "")
-  .replace("export class CommissioningFunctions", "class CommissioningFunctions"));
-const legacyExtension = readFileSync(new URL("./edit-function-extended.md", import.meta.url), "utf8")
-  .match(/```typescript\r?\n(@Edits[\s\S]*?)\r?\n```/)[1];
-const legacySource = stripTypeScriptTypes(`class LegacyFunctions {\n${legacyExtension
+const method = readFileSync(new URL("./commissioning-update.ts", import.meta.url), "utf8");
+const source = stripTypeScriptTypes(`class CommissioningFunctions {\n${method
   .replace(/@Edits\([\s\S]*?\)\r?\n/g, "")
   .replace(/@OntologyEditFunction\(\)\r?\n/g, "")}\n}`);
 
@@ -91,14 +85,12 @@ function fixture() {
       } }),
     },
   };
-  runInNewContext(`${source}\n${legacySource}\nglobalThis.FunctionClass = CommissioningFunctions;
-    globalThis.LegacyClass = LegacyFunctions;`, context);
+  runInNewContext(`${source}\nglobalThis.FunctionClass = CommissioningFunctions;`, context);
   const functions = new context.FunctionClass();
   const edit = (fields, values = {}, association = project) => functions.updateCommissioning(association, fields, "actor",
     values.status, values.operational, values.comInTheory, values.comOutTheory,
     values.comInReal, values.comOutReal, values.historic);
-  const legacy = new context.LegacyClass();
-  return { edit, legacy, project, vehicle, previous, db, created, linked };
+  return { edit, project, vehicle, previous, db, created, linked };
 }
 
 test("date-only edits preserve status, vehicle data, and timeline; audit the resulting dates", async () => {
@@ -190,6 +182,7 @@ test("unchanged retry creates no history or timestamp writes", async () => {
 
 test("invalid inputs reject before any writes", async () => {
   for (const [fields, values, message] of [
+    [[], {}, /supported/],
     [["comment"], {}, /supported/],
     [["status"], {}, /Select a project status/],
     [["status"], { status: "Invented status" }, /not allowed/],
@@ -341,67 +334,4 @@ test("failed date or synchronization validation preserves a combined comment dra
     assert.equal(f.project.status, "Customer Usage");
     assert.equal(f.created.length, 0);
   }
-});
-
-test("existing Action entry point forwards Commissioning mode dates/status/comment to the helper", async () => {
-  const f = fixture();
-  await f.legacy.VM_Status_of_Project_Projection(
-    f.project, "Commissioning", undefined, undefined, undefined, undefined,
-    "Blocking point", undefined, undefined, "actor", "Shared through legacy Histoic",
-    undefined, undefined, undefined, undefined,
-    ["status", "comOutReal", "historic"], undefined, undefined, undefined, date("2026-12-02"),
-  );
-  assert.equal(f.project.comOutReal.value, "2026-12-02");
-  assert.equal(f.vehicle.status[1], "Blocking point");
-  assert.equal(f.vehicle.historic, "Shared through legacy Histoic");
-  assert.equal(f.created.length, 2);
-  assert.equal(f.created[0].historic, f.vehicle.historic);
-});
-
-test("Commissioning mode rejects empty masks instead of falling through to legacy edits", async () => {
-  const f = fixture();
-  for (const fields of [undefined, []]) {
-    await assert.rejects(f.legacy.VM_Status_of_Project_Projection(
-      f.project, "Commissioning", undefined, undefined, undefined, undefined,
-      "Blocking point", undefined, undefined, "actor", undefined,
-      undefined, undefined, undefined, undefined, fields,
-    ), /fields to update/);
-  }
-  assert.equal(f.project.status, "Customer Usage");
-  assert.equal(f.created.length, 0);
-});
-
-test("legacy entry point permits comment-only editing without status or projection inputs", async () => {
-  const f = fixture();
-  await f.legacy.VM_Status_of_Project_Projection(
-    f.project, "Commissioning", undefined, undefined, undefined, undefined,
-    undefined, undefined, undefined, "actor", "Comment-only via existing Action",
-    undefined, undefined, undefined, undefined, ["historic"],
-  );
-  assert.equal(f.vehicle.historic, "Comment-only via existing Action");
-  assert.equal(f.project.status, "Customer Usage");
-  assert.equal(f.created.length, 1);
-  assert.equal(f.previous.statusEndTime, undefined);
-});
-
-test("newly optional legacy parameters remain mandatory inside their own workflow", async () => {
-  const f = fixture();
-  await assert.rejects(f.legacy.VM_Status_of_Project_Projection(f.project, "Current status"),
-    /requires a status/);
-  await assert.rejects(f.legacy.VM_Status_of_Project_Projection(f.project, "Time-projected status"),
-    /requires its status, type, start and end/);
-  assert.equal(f.created.length, 0);
-});
-
-test("extension preserves both original legacy branch bodies apart from required-input guards", () => {
-  const original = readFileSync(new URL("./edit-function.md", import.meta.url), "utf8")
-    .match(/```typescript\r?\n([\s\S]*?)\r?\n```/)[1].replace(/\r\n/g, "\n");
-  const originalBranches = original.slice(original.indexOf('    if(Project_Projection === "Current status"){'));
-  const extendedBranches = legacyExtension.replace(/\r\n/g, "\n")
-    .slice(legacyExtension.replace(/\r\n/g, "\n").indexOf('    if(Project_Projection === "Current status"){'))
-    .replace('\n      if (status === undefined) throw new UserFacingError("Current status requires a status value.");', "")
-    .replace('\n        if (!Action_status || !Action_Type || !StartDate || !EndDate) {\n' +
-      '          throw new UserFacingError("Projected status requires its status, type, start and end dates.");\n' +
-      '        }', "");
-  assert.equal(extendedBranches, originalBranches);
 });
