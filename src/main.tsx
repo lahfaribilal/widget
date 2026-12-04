@@ -3,7 +3,7 @@ import { HiddenVehicleManagementDropdownMapping, updateVehicleCommissioning, Veh
 import { FoundryWidget, useFoundryWidgetContext } from "@osdk/widget.client-react";
 import MainConfig from "./main.config.js";
 import { client } from "./client.js";
-import { Fragment, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   DATE_LABELS, EMPTY_FILTERS, PAGE_SIZE, assessCommissioning, changedDates, dateFromDay,
   dayNumber, editDateDraft, formatDate, loadPopulationPage, loadPopulationOptions,
@@ -206,6 +206,102 @@ function durationText(value: number | null): string {
   return value === null ? "—" : `${value} d`;
 }
 
+function VehicleDetailsDrawer({ row, draft, sharedCommentEdited, onClose, onOpenVehicle }: {
+  row: CommissioningRow;
+  draft?: DateDraft;
+  sharedCommentEdited: boolean;
+  onClose: () => void;
+  onOpenVehicle?: (row: CommissioningRow) => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const closeButton = useRef<HTMLButtonElement>(null);
+  const titleId = useId();
+  const contextId = useId();
+  const values = draft ? projectValues(draft) : row;
+  const changes = draft ? changedProjectFields(draft) : [];
+  const hasChanges = changes.length > 0 || sharedCommentEdited;
+
+  useEffect(() => {
+    const element = dialog.current;
+    if (!element) return;
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const previousOverflow = document.body.style.overflow;
+    element.showModal();
+    document.body.style.overflow = "hidden";
+    closeButton.current?.focus();
+    // A native modal traps focus and makes the population behind it inert.
+    function dismissBackdrop(event: PointerEvent) {
+      if (event.target !== element || !event.isPrimary || event.button !== 0) return;
+      const bounds = element!.getBoundingClientRect();
+      if (event.clientX < bounds.left || event.clientX > bounds.right
+        || event.clientY < bounds.top || event.clientY > bounds.bottom) onClose();
+    }
+    element.addEventListener("pointerdown", dismissBackdrop);
+    return () => {
+      element.removeEventListener("pointerdown", dismissBackdrop);
+      element.close();
+      document.body.style.overflow = previousOverflow;
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+    };
+  }, [onClose]);
+
+  return (
+    <dialog ref={dialog} className="vehicle-drawer" aria-labelledby={titleId} aria-describedby={contextId}
+      onCancel={event => { event.preventDefault(); onClose(); }}>
+      <div className="vehicle-drawer-layout">
+        <header className="vehicle-drawer-header">
+          <div><span className="drawer-eyebrow">Vehicle Project</span><h2 id={titleId}>Vehicle details</h2></div>
+          <button ref={closeButton} type="button" className="drawer-close" aria-label="Close vehicle details" onClick={onClose}>×</button>
+        </header>
+        <div className="vehicle-drawer-body">
+          <section className="drawer-identity" aria-label="Vehicle identity">
+            <span className="drawer-eyebrow">Vehicle title</span>
+            <h3>{row.title_ || "Title unavailable"}</h3>
+            <dl className="drawer-identifiers">
+              <div><dt>VIN</dt><dd>{row.vin || "Not available"}</dd></div>
+              {row.vehicleId && <div><dt>Vehicle ID</dt><dd>{row.vehicleId}</dd></div>}
+              {row.contremarque && <div><dt>Contremarque</dt><dd>{row.contremarque}</dd></div>}
+            </dl>
+          </section>
+          <section className="drawer-section" aria-labelledby={`${titleId}-project`}>
+            <div className="drawer-section-heading"><h3 id={`${titleId}-project`}>Project context</h3>{hasChanges && <span className="edited-label">Unsaved changes</span>}</div>
+            <p className="drawer-project-name">{row.project || "Unspecified project"}</p>
+            <div className="drawer-status-label"><span>Current project status</span>{changes.includes("status") && <span className="drawer-edited">Edited</span>}</div>
+            <span className={`status-trigger drawer-status ${statusAppearance(values.status)}`}><i className="status-swatch" aria-hidden="true" />{values.status || "No status"}</span>
+            {values.operational !== null && <p className="drawer-operational"><strong>{values.operational}</strong> operational{changes.includes("_Operationnal") && <span className="drawer-edited">Edited</span>}</p>}
+          </section>
+          <section className="drawer-section" aria-labelledby={`${titleId}-dates`}>
+            <div className="drawer-section-heading"><h3 id={`${titleId}-dates`}>Commissioning dates</h3><span>Start → End</span></div>
+            {(["Theory", "Real"] as const).map(basis => (
+              <div key={basis} className={`drawer-date-group ${basis.toLowerCase()}`}>
+                <h4><span className={`basis-label${basis === "Real" ? " real" : ""}`}>{basis}</span></h4>
+                <dl className="drawer-dates">
+                  {([`comIn${basis}`, `comOut${basis}`] as DateField[]).map((field, index) => (
+                    <div key={field} className={changes.includes(field) ? "is-edited" : undefined}>
+                      <dt>{index === 0 ? "Start" : "End"}{changes.includes(field) && <span className="drawer-edited">Edited</span>}</dt>
+                      <dd className={values.dates[field] ? undefined : "drawer-missing"}>{formatDate(values.dates[field])}</dd>
+                    </div>
+                  ))}
+                </dl>
+              </div>
+            ))}
+            <p className="drawer-context-note" id={contextId}>Dates and status are managed independently. Edit them in the table; this view includes your unsaved changes.</p>
+            {sharedCommentEdited && <p className="drawer-draft-note">This vehicle also has an unsaved shared comment.</p>}
+          </section>
+          <section className="drawer-software" aria-labelledby={`${titleId}-software`}>
+            <h3 id={`${titleId}-software`}>Software content</h3>
+            <p>Continue to the existing Vehicle Project page to configure software content.</p>
+            <button type="button" className="outline-button" disabled={!onOpenVehicle}
+              onClick={() => onOpenVehicle?.(values)}>Configure SW content<span aria-hidden="true">↗</span></button>
+            {!onOpenVehicle && <small>Vehicle Project navigation is not connected.</small>}
+          </section>
+        </div>
+        <footer className="vehicle-drawer-footer"><span>{hasChanges ? "Your changes remain unsaved." : "Your filters and table position are preserved."}</span><button type="button" className="primary-button" onClick={onClose}>Return to overview</button></footer>
+      </div>
+    </dialog>
+  );
+}
+
 interface PageRequest {
   source?: PopulationSource;
   filters: PopulationFilters;
@@ -225,6 +321,8 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
   const [drafts, setDrafts] = useState(new Map<string, DateDraft>());
   const [commentDrafts, setCommentDrafts] = useState(new Map<string, CommentDraft>());
   const [editorRow, setEditorRow] = useState<CommissioningRow>();
+  const [detailsRow, setDetailsRow] = useState<CommissioningRow>();
+  const closeDetails = useCallback(() => setDetailsRow(undefined), []);
   const editorOpen = Boolean(editorRow);
   const editorVehicleKey = editorRow?.vehicleKey;
   const editorClose = useRef<HTMLButtonElement>(null);
@@ -739,9 +837,9 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
                     <Fragment key={row.key}>
                       <tr className="theory-row" data-editing={isEditing || undefined}>
                         <td rowSpan={2} className="vehicle-context">
-                          <button type="button" className="vehicle-link" disabled={!row.vehicleFound || !onOpenVehicle}
-                            title={!onOpenVehicle ? "Vehicle navigation is available when connected to Workshop." : !row.vehicleFound ? "Linked vehicle unavailable" : "Open Vehicle Project"}
-                            onClick={() => onOpenVehicle?.(row)}>{displayIdentifier}<span aria-hidden="true">↗</span></button>
+                          <button type="button" className="vehicle-link" disabled={!row.vehicleFound}
+                            title={!row.vehicleFound ? "Linked vehicle unavailable" : "Open vehicle details"}
+                            aria-haspopup="dialog" onClick={() => setDetailsRow(row)}>{displayIdentifier}<span aria-hidden="true">↗</span></button>
                           {identifier !== "vin" && row.vin && <span className="vehicle-secondary">{row.vin}</span>}
                           {!row.vehicleFound && <span className="vehicle-secondary">{row.vehicleKey ? "Linked vehicle unavailable" : "Vehicle reference missing"}</span>}
                           <div className="project-context"><span className="project-label">{row.project || "Unspecified project"}</span>{dirty && <span className="edited-label">Edited</span>}</div>
@@ -847,6 +945,8 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
         </section>}
         </fieldset>
       </main>
+      {detailsRow && <VehicleDetailsDrawer row={detailsRow} draft={drafts.get(detailsRow.key)}
+        sharedCommentEdited={commentDrafts.has(detailsRow.vehicleKey)} onClose={closeDetails} onOpenVehicle={onOpenVehicle} />}
     </div>
   );
 }
