@@ -308,6 +308,12 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
       root.current?.querySelectorAll<HTMLDetailsElement>(".filter-menu[open], .assessment-rules[open]").forEach(menu => {
         if (event instanceof KeyboardEvent ? event.key === "Escape" : !menu.contains(event.target as Node)) menu.open = false;
       });
+      if (event instanceof KeyboardEvent && event.key === "Escape" && event.target instanceof Element
+        && event.target.closest(".characteristics-panel") && root.current?.contains(event.target)) {
+        event.preventDefault();
+        setCharacteristicsOpen(false);
+        characteristicButton.current?.focus();
+      }
     }
     document.addEventListener("pointerdown", closeMenus);
     document.addEventListener("keydown", closeMenus);
@@ -411,8 +417,7 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
           <button type="button" className="text-button reset-filters" onClick={() => { setFilters({ ...EMPTY_FILTERS }); setReviewingDrafts(false); }}>Reset filters</button>
         </section>
 
-        {characteristicsOpen && <section id={characteristicPanelId} className="characteristics-panel" aria-label="Vehicle characteristics"
-          onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); closeCharacteristics(); } }}>
+        {characteristicsOpen && <section id={characteristicPanelId} className="characteristics-panel" aria-label="Vehicle characteristics">
           <div className="characteristics-heading">
             <div><h2>Vehicle characteristics</h2><p>Choose any values within a field. Different fields must all match.</p></div>
             <button type="button" className="text-button" onClick={closeCharacteristics}>Done</button>
