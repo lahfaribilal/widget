@@ -27,7 +27,7 @@ export interface VehicleRecord extends Partial<Record<CharacteristicField, strin
   contremarque?: string | null;
 }
 
-export const IDENTIFIER_LABELS = { vin: "VIN", vehicleId: "Vehicle ID", contremarque: "Contremarque", title_: "Title" } as const;
+export const IDENTIFIER_LABELS = { title_: "Title" , vin: "VIN", vehicleId: "Vehicle ID", contremarque: "Contremarque" } as const;
 export type VehicleIdentifier = keyof typeof IDENTIFIER_LABELS;
 
 export function vehicleIdentifierText(row: CommissioningRow, identifier: VehicleIdentifier): string {

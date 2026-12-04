@@ -223,7 +223,7 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
   const characteristicPanelId = useId();
   const characteristicButton = useRef<HTMLButtonElement>(null);
   const projectsKey = JSON.stringify([...filters.projects].sort());
-  const [identifier, setIdentifier] = useState<VehicleIdentifier>("vin");
+  const [identifier, setIdentifier] = useState<VehicleIdentifier>("title_");
   const [expanded, setExpanded] = useState(new Set<string>());
   const [reviewingDrafts, setReviewingDrafts] = useState(false);
   const [draftPage, setDraftPage] = useState(0);
