@@ -6,10 +6,11 @@ import { runInNewContext } from "node:vm";
 
 // Execute the actual function body with isolated Foundry substitutes. This checks
 // business behavior, not generated ontology bindings, decorators, or Action settings.
-const method = readFileSync(new URL("./commissioning-update.ts", import.meta.url), "utf8");
-const source = stripTypeScriptTypes(`class CommissioningFunctions {\n${method
+const source = stripTypeScriptTypes(readFileSync(new URL("./commissioning-update.ts", import.meta.url), "utf8")
+  .replace(/^import[\s\S]*?from "@foundry\/[^"\n]+";\r?\n/gm, "")
   .replace(/@Edits\([\s\S]*?\)\r?\n/g, "")
-  .replace(/@OntologyEditFunction\(\)\r?\n/g, "")}\n}`);
+  .replace(/@OntologyEditFunction\(\)\r?\n/g, "")
+  .replace("export class CommissioningFunctions", "class CommissioningFunctions"));
 
 class LocalDate {
   constructor(value) { this.value = value; }
@@ -41,9 +42,14 @@ class Query {
   filter(build) { return new Query(this.rows.filter(build(properties))); }
   orderBy(build) {
     const { key, direction } = build(properties);
-    return new Query([...this.rows].sort((a, b) =>
-      (comparable(a[key]) - comparable(b[key])) * direction));
+    return new OrderedQuery([...this.rows].sort((a, b) => {
+      const first = comparable(a[key]), second = comparable(b[key]);
+      return (first < second ? -1 : first > second ? 1 : 0) * direction;
+    }));
   }
+}
+// Like TSv1, unordered ObjectSet has no takeAsync method.
+class OrderedQuery extends Query {
   async takeAsync(limit) { return this.rows.slice(0, limit); }
 }
 
