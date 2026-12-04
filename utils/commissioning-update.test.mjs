@@ -93,7 +93,8 @@ function fixture() {
   };
   runInNewContext(`${source}\nglobalThis.FunctionClass = CommissioningFunctions;`, context);
   const functions = new context.FunctionClass();
-  const edit = (fields, values = {}, association = project) => functions.updateCommissioning(association, fields, "actor",
+  const edit = (fields, values = {}, association = project) => functions.updateCommissioning(association, fields,
+    "currentUser" in values ? values.currentUser : "actor",
     values.status, values.operational, values.comInTheory, values.comOutTheory,
     values.comInReal, values.comOutReal, values.historic);
   return { edit, project, vehicle, previous, db, created, linked };
@@ -138,6 +139,19 @@ test("status update synchronizes one vehicle entry and links two distinct histor
   assert.equal(f.linked[1], f.created[1]);
   assert.equal(f.previous.statusEndTime, f.created[1].statusStartTime);
   assert.equal(f.created[0].modificationTimestamp, f.created[1].statusStartTime);
+});
+
+test("omitting currentUser permits updates and history creation like the legacy function", async () => {
+  const f = fixture();
+  await f.edit(["status", "historic"], {
+    status: "Blocking point", historic: "No required user input", currentUser: undefined,
+  });
+  assert.equal(f.project.status, "Blocking point");
+  assert.equal(f.vehicle.status[1], "Blocking point");
+  assert.equal(f.vehicle.historic, "No required user input");
+  assert.equal(f.created.length, 2);
+  assert.equal(f.created[0].user, undefined);
+  assert.equal(f.created[1].user, undefined);
 });
 
 test("leaving Functional Partial automatically clears the operational value", async () => {

@@ -9,7 +9,7 @@ import {
 
 export class CommissioningFunctions {
   // Re-export this class from src/index.ts to expose the function in Foundry.
-  // Bind currentUser to the authenticated Action user.
+  // currentUser is optional, matching the legacy function.
   // Listed dates/historic with omitted values are cleared; unlisted fields are untouched.
   // Include historic in only one submitted patch per vehicle.
   @Edits(VehicleManagementByProjectTable1, VmVehicleManagementMain,
@@ -18,7 +18,7 @@ export class CommissioningFunctions {
   public async updateCommissioning(
     project: VehicleManagementByProjectTable1,
     changedFields: string[],
-    currentUser: string,
+    currentUser?: string,
     status?: string,
     operational?: string,
     comInTheory?: LocalDate,
@@ -39,7 +39,7 @@ export class CommissioningFunctions {
     function createSnapshot(
       project: VehicleManagementByProjectTable1,
       vehicle: VmVehicleManagementMain,
-      user: string,
+      user: string | undefined,
       now: Timestamp,
     ): VmVehiclesProjectHistorization {
       const history = Objects.create().vmVehiclesProjectHistorization(Uuid.random());
@@ -63,7 +63,6 @@ export class CommissioningFunctions {
     if (!changedFields.length || changedFields.some(f => !EDITABLE_FIELDS.includes(f))) {
       throw new UserFacingError("Select only supported commissioning fields to update.");
     }
-    if (!currentUser.trim()) throw new UserFacingError("The Action user is required.");
     const fields = new Set(changedFields);
     const statusRequested = fields.has("status");
     const operationalRequested = fields.has("_Operationnal");
