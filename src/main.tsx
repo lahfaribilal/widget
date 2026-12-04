@@ -29,13 +29,14 @@ interface WidgetProps {
 
 const NO_OPTIONS: FilterOption[] = [];
 
-function FilterMenu({ label, options, selected, loading, onChange, countUnit }: {
+function FilterMenu({ label, options, selected, loading, onChange, countUnit, appearance }: {
   label: string;
   options: FilterOption[];
   selected: string[];
   loading: boolean;
   onChange: (values: string[]) => void;
   countUnit?: string;
+  appearance?: (value: string) => string;
 }) {
   const [open, setOpen] = useState(false);
   const values = useMemo(() => {
@@ -47,11 +48,11 @@ function FilterMenu({ label, options, selected, loading, onChange, countUnit }: 
     <div className="filter-field">
       <span className="field-label">{label}</span>
       <details className="filter-menu" onToggle={event => setOpen(event.currentTarget.open)}>
-        <summary aria-busy={loading}>
-          <span>{selected.length ? `${selected.length} selected` : loading ? `Loading ${label.toLowerCase()}…` : `All ${label.toLowerCase()}`}</span>
+        <summary aria-busy={loading} className={selected.length ? "has-selection" : undefined}>
+          <span><span className="sr-only">{label} · </span>{selected.length ? `${selected.length} selected` : loading ? "Loading choices…" : `All ${label.toLowerCase()}`}</span>
           <span className="chevron" aria-hidden="true" />
         </summary>
-        {open && <div className="filter-options" aria-label={label}>
+        {open && <div className="filter-options" role="group" aria-label={label}>
           <button type="button" className="text-button" disabled={!selected.length} onClick={() => onChange([])}>Clear selection</button>
           {!values.length && <p>{loading ? "Loading choices…" : "No values available"}</p>}
           {values.map(([value, count]) => (
@@ -59,7 +60,8 @@ function FilterMenu({ label, options, selected, loading, onChange, countUnit }: 
               <input type="checkbox" checked={selected.includes(value)} onChange={event => {
                 onChange(event.target.checked ? [...selected, value] : selected.filter(item => item !== value));
               }} />
-              <span>{value || "Not specified"}</span>
+              {appearance && <i className={`status-swatch ${appearance(value)}`} aria-hidden="true" />}
+              <span className="option-label">{value || "Not specified"}</span>
               {countUnit && count !== undefined && <span className="filter-option-count" aria-label={`${count} ${countUnit}`} title={`${count} ${countUnit}`}>{count.toLocaleString()}</span>}
             </label>
           ))}
@@ -111,7 +113,7 @@ function DateCell({ field, value, changed, error, context, today, onChange }: {
           aria-label={`Edit ${DATE_LABELS[field]} for ${context}, ${formatDate(value)}`}
           aria-describedby={error ? errorId : undefined}
           onClick={() => setEditing(true)}>
-          <span>{formatDate(value)}</span><span className="edit-mark" aria-hidden="true">↗</span>
+          <span>{formatDate(value)}</span><span className="edit-mark" aria-hidden="true" />
         </button>
       )}
       {error && <span id={errorId} className="field-error">{error}</span>}
@@ -135,7 +137,9 @@ function Timeline({ row, dates, today }: { row: CommissioningRow; dates: Commiss
     const firstDay = dayNumber(first);
     const lastDay = dayNumber(last);
     const drawable = firstDay !== null && lastDay !== null && lastDay >= firstDay;
-    const endpoint = firstDay ?? lastDay;
+    const endpoints = new Set([firstDay, lastDay].filter((day): day is number => day !== null));
+    const unavailable = !endpoints.size ? (kind === "real" ? "Not started" : "Theory dates missing")
+      : firstDay === null ? "Start missing" : lastDay === null ? "End missing" : "End before start";
     return (
       <div className={`timeline-lane ${kind}`}>
         {ticks.map(tick => <i key={tick} className="timeline-gridline" style={{ left: position(tick) }} />)}
@@ -145,13 +149,13 @@ function Timeline({ row, dates, today }: { row: CommissioningRow; dates: Commiss
             title={`${formatDate(first)} to ${kind === "real" && !dates.comOutReal ? "today" : formatDate(last)}`} />
         ) : (
           <>
-            {endpoint !== null && <span className={`timeline-endpoint ${kind}`} style={{ left: position(endpoint) }} />}
+            {[...endpoints].map(day => <span key={day} className={`timeline-endpoint ${kind}`} style={{ left: position(day) }} />)}
             <span className="timeline-unavailable">
-              {kind === "real" && !first && !last ? "Not started" : "Dates incomplete or inconsistent"}
+              <span>{unavailable}</span>
             </span>
           </>
         )}
-        <i className="today-marker" style={{ left: todayPosition }}>{kind === "theory" && <span>Today</span>}</i>
+        <i className="today-marker" style={{ left: todayPosition }} />
       </div>
     );
   }
@@ -161,7 +165,10 @@ function Timeline({ row, dates, today }: { row: CommissioningRow; dates: Commiss
       <div className="timeline-heading"><strong>Theory / Real timeline</strong><span>{row.project || "Unspecified project"} · {formatDate(today)}</span></div>
       <div className="timeline-chart" role="img"
         aria-label={`Theory ${formatDate(dates.comInTheory)} to ${formatDate(dates.comOutTheory)}. Real ${formatDate(dates.comInReal)} to ${dates.comOutReal ? formatDate(dates.comOutReal) : dates.comInReal ? "today, ongoing" : "not started"}. ${assessment.label}.`}>
-        <div className="timeline-axis">{ticks.map(tick => <span key={tick} style={{ left: position(tick) }}>{formatDate(dateFromDay(tick), false)}</span>)}</div>
+        <div className="timeline-axis">
+          <span className="today-tag" style={{ left: todayPosition }}>Today</span>
+          {ticks.map(tick => <span key={tick} className="axis-tick" style={{ left: position(tick) }}>{formatDate(dateFromDay(tick), false)}</span>)}
+        </div>
         <span className="lane-label">Theory</span>{lane(dates.comInTheory, dates.comOutTheory, "theory")}
         <span className="lane-label real">Real{dates.comInReal && !dates.comOutReal ? " · to date" : ""}</span>
         {lane(dates.comInReal, dates.comOutReal || (dates.comInReal ? today : null), "real")}
@@ -174,13 +181,25 @@ function Timeline({ row, dates, today }: { row: CommissioningRow; dates: Commiss
   );
 }
 
+const STATUS_APPEARANCE = new Map([
+  ["customer usage", "green"],
+  ["functional partial", "orange"],
+  ["blocking point", "red"],
+  ["workshop activities", "brown"],
+  ["in transit/shipment", "blue"],
+  ["flying test", "teal"],
+  ["update xcu", "navy"],
+  ["commissioning phase 1", "purple1"],
+  ["commissioning phase 2", "purple2"],
+  ["commissioning phase 3", "purple3"],
+  ["commissioning phase 4", "purple4"],
+  ["commissioning phase 5", "purple5"],
+  ["general assembly", "bluegray"],
+  ["scrapped", "charcoal"],
+]);
+
 function statusAppearance(status: string): string {
-  const value = status.toLowerCase();
-  if (value === "customer usage") return "green";
-  if (value === "functional partial") return "orange";
-  if (value === "blocking point") return "red";
-  if (value.startsWith("commissioning phase")) return "purple";
-  return "neutral";
+  return STATUS_APPEARANCE.get(status.trim().toLowerCase().replace(/\s*\/\s*/g, "/")) ?? "neutral";
 }
 
 function durationText(value: number | null): string {
@@ -209,6 +228,7 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
   const editorOpen = Boolean(editorRow);
   const editorVehicleKey = editorRow?.vehicleKey;
   const editorClose = useRef<HTMLButtonElement>(null);
+  const editorTrigger = useRef<HTMLButtonElement | null>(null);
   const [statusChoices, setStatusChoices] = useState<{ values: string[]; loading: boolean; error: string }>({ values: [], loading: true, error: "" });
   const [statusRetry, setStatusRetry] = useState(0);
   const [commentState, setCommentState] = useState<{ key?: string; value: string | null; loading: boolean; error: string }>({ value: null, loading: true, error: "" });
@@ -416,6 +436,11 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
   const hiddenDrafts = draftRows.filter(row => !visibleKeys.has(row.key)).length;
   const dateCount = [...drafts.values()].reduce((count, draft) => count + changedDates(draft.base.dates, draft.dates).length, 0);
   const statusCount = [...drafts.values()].filter(draft => changedProjectFields(draft).some(field => field === "status" || field === "_Operationnal")).length;
+  const draftBreakdown = [
+    dateCount ? `${dateCount} ${dateCount === 1 ? "date" : "dates"}` : "",
+    statusCount ? `${statusCount} ${statusCount === 1 ? "status or percentage edit" : "status or percentage edits"}` : "",
+    commentDrafts.size ? `${commentDrafts.size} shared ${commentDrafts.size === 1 ? "comment" : "comments"}` : "",
+  ].filter(Boolean).join(" · ");
   const invalidDrafts = validToday ? [...drafts.values()].filter(draft => Object.keys(validateProjectDraft(draft, today)).length).length : drafts.size;
   const loading = filtersPending || !currentPage || pageState.phase === "loading" || pageState.phase === "waiting";
   const failure = hostError || (currentPage && !filtersPending ? pageState.error : "");
@@ -433,6 +458,7 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
   const characteristicError = currentCharacteristics ? characteristicsState.error : "";
   const characteristicsLoading = currentCharacteristics ? characteristicsState.loading : true;
   const characteristicCount = CHARACTERISTIC_FIELDS.reduce((sum, field) => sum + (filters.characteristics?.[field]?.length ?? 0), 0);
+  const hasFilters = Boolean(filters.search || filters.projects.length || filters.statuses.length || characteristicCount || filters.unfinishedOnly);
   const pageIndex = reviewingDrafts ? reviewPage : request.index;
   const canPrevious = pageIndex > 0 && (reviewingDrafts || !loading);
   const canNext = reviewingDrafts
@@ -476,9 +502,13 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
   }
 
   function closeEditor() {
+    const trigger = editorTrigger.current;
     const key = editorRow?.key;
     setEditorRow(undefined);
-    window.requestAnimationFrame(() => document.getElementById(`status-${encodeURIComponent(key ?? "")}`)?.focus());
+    window.requestAnimationFrame(() => {
+      const target = trigger?.isConnected ? trigger : document.getElementById(`status-${encodeURIComponent(key ?? "")}`);
+      target?.focus();
+    });
   }
 
   async function saveChanges() {
@@ -540,37 +570,37 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
   return (
     <div className="commissioning-widget" ref={root}>
       <main>
-        <fieldset className="widget-controls" disabled={saving} aria-busy={saving}>
+        <fieldset className="widget-controls" disabled={saving}>
         <legend className="sr-only">Commissioning table and editing controls</legend>
         <div className="page-heading">
-          <div><p className="eyebrow">Vehicle / project follow-up</p><h1>Commissioning</h1></div>
-          <div className="assessment-date"><span className="calendar-mark" aria-hidden="true" /><span>Assessed on <strong>{validToday ? formatDate(today) : today}</strong></span></div>
+          <h1>Commissioning</h1>
+          <div className="assessment-date"><span className="calendar-mark" aria-hidden="true" /><span>Assessment date</span><strong>{validToday ? formatDate(today) : today}</strong></div>
         </div>
 
         <section className="population-filters" aria-label="Population filters">
+          <label className="filter-field vehicle-search"><span className="field-label">Find a vehicle</span>
+            <span className="search-control"><i className="search-mark" aria-hidden="true" /><input type="search" placeholder="VIN, vehicle ID, Contremarque, or title prefix" value={filters.search}
+              onChange={event => { setFilters(previous => ({ ...previous, search: event.target.value })); setReviewingDrafts(false); }} /></span>
+          </label>
           <FilterMenu label="Projects" options={options?.projects ?? NO_OPTIONS} selected={filters.projects} loading={!options && !optionsError}
             onChange={projects => { setFilters(previous => ({ ...previous, projects })); setReviewingDrafts(false); }} />
-          <FilterMenu label="Statuses" countUnit={options ? "project follow-ups" : undefined} options={options?.statuses ?? NO_OPTIONS} selected={filters.statuses} loading={!options && !optionsError}
+          <FilterMenu label="Statuses" appearance={statusAppearance} countUnit={options ? "project follow-ups" : undefined} options={options?.statuses ?? NO_OPTIONS} selected={filters.statuses} loading={!options && !optionsError}
             onChange={statuses => { setFilters(previous => ({ ...previous, statuses })); setReviewingDrafts(false); }} />
-          <label className="filter-field vehicle-search"><span className="field-label">Vehicle</span>
-            <input type="search" placeholder="Search VIN, Vehicle ID, Contremarque or Title prefix" value={filters.search}
-              onChange={event => { setFilters(previous => ({ ...previous, search: event.target.value })); setReviewingDrafts(false); }} />
-          </label>
           <div className="filter-field characteristics-trigger">
-            <span className="field-label">Vehicle characteristics</span>
-            <button type="button" ref={characteristicButton} aria-expanded={characteristicsOpen} aria-controls={characteristicPanelId}
+            <span className="field-label">Characteristics</span>
+            <button type="button" ref={characteristicButton} aria-expanded={characteristicsOpen} aria-controls={characteristicPanelId} className={characteristicCount ? "has-selection" : undefined}
               onClick={() => setCharacteristicsOpen(value => !value)}>
               <span>{characteristicCount ? `${characteristicCount} selected values` : "All characteristics"}</span><span className="chevron" aria-hidden="true" />
             </button>
           </div>
-          <button type="button" className="text-button reset-filters" onClick={() => { setFilters({ ...EMPTY_FILTERS }); setReviewingDrafts(false); }}>Reset filters</button>
+          <button type="button" className="text-button reset-filters" disabled={!hasFilters} onClick={() => { setFilters({ ...EMPTY_FILTERS }); setReviewingDrafts(false); }}>Reset filters</button>
         </section>
 
         {characteristicsOpen && <section id={characteristicPanelId} className="characteristics-panel" aria-label="Vehicle characteristics">
           <div className="characteristics-heading">
             <div><h2>Vehicle characteristics</h2><p>Choose any values within a field. Different fields must all match.</p></div>
-            <div><button type="button" className="text-button" onClick={refreshCharacteristics} disabled={characteristicsLoading}>Refresh choices</button>
-              <button type="button" className="text-button" onClick={closeCharacteristics}>Done</button></div>
+            <div className="characteristics-actions"><button type="button" className="text-button" onClick={refreshCharacteristics} disabled={characteristicsLoading}>Refresh choices</button>
+              <button type="button" className="outline-button" onClick={closeCharacteristics}>Done</button></div>
           </div>
           {characteristicError ? <div className="query-feedback" role="status">Characteristic choices could not be loaded. <span>{characteristicError}</span>
             {characteristicOptions && <span>Choices shown are incomplete.</span>}
@@ -599,14 +629,15 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
           </div>
         </section>}
 
-        {(filters.projects.length > 0 || filters.statuses.length > 0 || characteristicCount > 0) && <div className="filter-chips">
+        {(filters.projects.length > 0 || filters.statuses.length > 0 || characteristicCount > 0) && <div className="filter-chips" role="group" aria-label="Active filters">
           {(["projects", "statuses"] as const).flatMap(field => filters[field].map(value => (
             <button type="button" key={`${field}-${value}`} onClick={() => {
               setFilters(previous => ({ ...previous, [field]: previous[field].filter(item => item !== value) }));
               setReviewingDrafts(false);
             }}
               aria-label={`Remove ${field} filter ${value || "Not specified"}`}>
-              {value || "Not specified"}<span aria-hidden="true">×</span>
+              {field === "statuses" && <i className={`status-swatch ${statusAppearance(value)}`} aria-hidden="true" />}
+              <span className="chip-label">{value || "Not specified"}</span><span className="chip-close" aria-hidden="true">×</span>
             </button>
           )))}
           {CHARACTERISTIC_FIELDS.flatMap(field => (filters.characteristics?.[field] ?? []).map(value => (
@@ -614,23 +645,24 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
               onClick={() => {
                 setFilters(previous => ({ ...previous, characteristics: { ...previous.characteristics, [field]: previous.characteristics?.[field]?.filter(item => item !== value) ?? [] } }));
                 setReviewingDrafts(false);
-              }}>{CHARACTERISTIC_LABELS[field]}: {value || "Not specified"}<span aria-hidden="true">×</span></button>
+              }}><span className="chip-label">{CHARACTERISTIC_LABELS[field]} · {value || "Not specified"}</span><span className="chip-close" aria-hidden="true">×</span></button>
           )))}
         </div>}
 
         {optionsError && <div className="query-feedback" role="status">Filter choices could not be loaded. <span>{optionsError}</span><button type="button" className="text-button" onClick={() => setOptionsRetry(value => value + 1)}>Retry choices</button></div>}
         {options?.limited && <div className="query-feedback" role="status">Filter choices reached the display limit. Narrow the bound population to refine the available choices.</div>}
 
+        <section className="results-panel" aria-label="Vehicle-project follow-ups">
         <div className="table-toolbar">
           <div className="population-scope">
-            <label className="unfinished-toggle"><input type="checkbox" checked={filters.unfinishedOnly}
-              onChange={event => { setFilters(previous => ({ ...previous, unfinishedOnly: event.target.checked })); setReviewingDrafts(false); }} />Only unfinished commissioning</label>
-            <span className="population-count" role="status">{reviewingDrafts ? `${draftRows.length} modified follow-ups`
+            <h2>{reviewingDrafts ? "Modified follow-ups" : "Vehicle-project follow-ups"}</h2>
+            <span className="population-count" role="status">{reviewingDrafts ? `${draftRows.length.toLocaleString()} ${draftRows.length === 1 ? "follow-up" : "follow-ups"} with drafts`
               : totals ? `${totals.vehicles.toLocaleString()} vehicles · ${totals.associations.toLocaleString()} project follow-ups`
               : countsError ? "Population totals unavailable" : "Counting population…"}</span>
           </div>
           <div className="table-tools">
-            <span className="edit-hint">Select a status or date to edit</span>
+            <label className="unfinished-toggle"><input type="checkbox" checked={filters.unfinishedOnly}
+              onChange={event => { setFilters(previous => ({ ...previous, unfinishedOnly: event.target.checked })); setReviewingDrafts(false); }} />Only unfinished commissioning</label>
             <details className="assessment-rules"><summary>Assessment rules <span aria-hidden="true">ⓘ</span></summary>
               <div className="rules-popover">
                 <strong>Theory / Real assessment</strong>
@@ -656,25 +688,31 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
           </li>)}</ul>}
         </div>}
 
-        <div className="table-region" role="region" aria-label="Commissioning population">
+        <p className="table-scroll-hint">Scroll the table to view dates and actions <span aria-hidden="true">↔</span></p>
+        <div className="table-region" role="region" aria-label="Commissioning population" tabIndex={0}>
           <table className="commissioning-table" aria-label="Commissioning dates and assessment by vehicle and project">
-            <colgroup><col className="context-column" /><col className="status-column" /><col className="assessment-column" /><col className="basis-column" /><col className="date-column" /><col className="date-column" /><col className="duration-column" /><col className="actions-column" /></colgroup>
+            <colgroup><col className="context-column" /><col className="status-column" /><col className="assessment-column" /></colgroup>
+            <colgroup><col className="basis-column" /><col className="date-column" span={2} /><col className="duration-column" /></colgroup>
+            <colgroup><col className="actions-column" /></colgroup>
             <thead><tr>
-              <th scope="col" className="context-heading">Vehicle / project
+              <th scope="col" rowSpan={2} className="context-heading">Vehicle / project
                 <select aria-label="Vehicle identifier" value={identifier} onChange={event => setIdentifier(event.target.value as VehicleIdentifier)}>
                   {(Object.keys(IDENTIFIER_LABELS) as VehicleIdentifier[]).map(value => <option key={value} value={value}>{IDENTIFIER_LABELS[value]}</option>)}
                 </select>
               </th>
-              <th scope="col">Current project<br />status</th><th scope="col">Delivery assessment</th>
+              <th scope="col" rowSpan={2}>Project status</th><th scope="col" rowSpan={2}>Delivery assessment</th>
+              <th scope="colgroup" colSpan={4} className="dates-heading">Commissioning dates</th>
+              <th scope="col" rowSpan={2}>Actions</th>
+            </tr><tr className="date-headings">
               <th scope="col"><span className="sr-only">Theory or Real</span></th><th scope="col">Start</th><th scope="col">End</th>
-              <th scope="col" className="duration-heading">Duration<span>calendar days</span></th>
-              <th scope="col"><span className="sr-only">Timeline and reset</span></th>
+              <th scope="col" className="duration-heading">Duration</th>
             </tr></thead>
             <tbody>
               {!validToday ? <tr><td colSpan={8} className="table-state"><strong>Invalid Today reference</strong><p>Set the Today parameter to a valid YYYY-MM-DD calendar date.</p></td></tr>
                 : failure && !reviewingDrafts ? <tr><td colSpan={8} className="table-state error-state"><strong>Unable to load this page</strong><p>{failure}</p><button type="button" className="outline-button" onClick={reloadResults}>Reload results</button></td></tr>
                 : loading && !reviewingDrafts ? <tr><td colSpan={8} className="table-state"><span className="loading-indicator" aria-hidden="true" /><strong role="status">{source ? "Loading vehicle-project records" : "Waiting for Workshop parameters"}</strong><p>Loading up to {PAGE_SIZE} records for this page</p></td></tr>
-                : !visible.length ? <tr><td colSpan={8} className="table-state"><strong>No follow-ups in this view</strong><p>{pageState.nextPageToken && !reviewingDrafts ? "Continue to the next page to view more results." : "Adjust the population filters or check the bound population."}</p></td></tr>
+                : !visible.length ? <tr><td colSpan={8} className="table-state"><strong>{reviewingDrafts ? "No modified follow-ups" : "No follow-ups in this view"}</strong>
+                  <p>{reviewingDrafts ? "All drafts in this view have been cleared." : pageState.nextPageToken ? "Continue to the next page to view more results." : hasFilters ? "Adjust the population filters to broaden your results." : "No vehicle-project associations were returned for this population."}</p></td></tr>
                 : visible.map(row => {
                   const draft = drafts.get(row.key);
                   const dates = draft?.dates ?? row.dates;
@@ -699,7 +737,7 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
                     onChange={value => setDrafts(previous => editDateDraft(previous, row, field, value))} />;
                   return (
                     <Fragment key={row.key}>
-                      <tr className="theory-row" data-tone={assessment.tone}>
+                      <tr className="theory-row" data-editing={isEditing || undefined}>
                         <td rowSpan={2} className="vehicle-context">
                           <button type="button" className="vehicle-link" disabled={!row.vehicleFound || !onOpenVehicle}
                             title={!onOpenVehicle ? "Vehicle navigation is available when connected to Workshop." : !row.vehicleFound ? "Linked vehicle unavailable" : "Open Vehicle Project"}
@@ -709,14 +747,22 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
                           <div className="project-context"><span className="project-label">{row.project || "Unspecified project"}</span>{dirty && <span className="edited-label">Edited</span>}</div>
                         </td>
                         <td rowSpan={2} className="project-status">
-                          <button type="button" id={`status-${encodeURIComponent(row.key)}`} className={`status-pill status-trigger ${statusAppearance(values.status)}${statusEdited ? " is-edited" : ""}`}
-                            aria-label={`Edit status and comment for ${context}`} aria-expanded={isEditing} aria-controls={editorId}
-                            onClick={() => isEditing ? closeEditor() : setEditorRow(row)}>
+                          <button type="button" id={`status-${encodeURIComponent(row.key)}`} className={`status-trigger ${statusAppearance(values.status)}${statusEdited ? " is-edited" : ""}`}
+                            aria-label={`Edit status for ${context}, ${values.status || "No status"}${statusEdited ? ", edited" : ""}`} aria-expanded={isEditing} aria-controls={editorId}
+                            onClick={event => {
+                              if (isEditing) closeEditor();
+                              else { editorTrigger.current = event.currentTarget; setEditorRow(row); }
+                            }}>
+                            <i className="status-swatch" aria-hidden="true" />
                             <span>{values.status || "No status"}</span><span className="chevron" aria-hidden="true" />
                           </button>
-                          {values.operational !== null && <span className="operational-value">% Operational · {values.operational}</span>}
+                          {values.operational !== null && <span className="operational-value"><strong>{values.operational}</strong> operational</span>}
                           <button type="button" className={`text-button comment-link${sharedComment ? " is-edited" : ""}`}
-                            aria-expanded={isEditing} aria-controls={editorId} onClick={() => setEditorRow(row)}>Comment{sharedComment ? " · edited" : ""}<span>Shared across projects</span></button>
+                            aria-label={`Edit shared vehicle comment for ${context}${sharedComment ? ", edited" : ""}`}
+                            aria-expanded={isEditing} aria-controls={editorId} onClick={event => {
+                              if (isEditing) editorClose.current?.focus();
+                              else { editorTrigger.current = event.currentTarget; setEditorRow(row); }
+                            }}><i className="comment-mark" aria-hidden="true" />Shared comment{sharedComment ? " · Edited" : ""}</button>
                           {validation.operational && <span className="field-error">{validation.operational}</span>}
                         </td>
                         <td rowSpan={2} className="assessment-cell"><span className="progress-phase">{assessment.phase}</span>
@@ -739,39 +785,43 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
                         <td className={`duration-value${assessment.tone === "orange" ? " exceeded" : ""}`}>{durationText(assessment.realDuration)}{assessment.phase === "Ongoing" && assessment.realDuration !== null && <span>to date</span>}</td>
                       </tr>
                       <tr className="status-editor-row" id={editorId} hidden={!isEditing}><td colSpan={8}>{isEditing && <section className="status-editor" aria-label={`Status and shared comment for ${context}`}>
-                        <header><div><strong>Status &amp; comment</strong><span>{displayIdentifier} · {row.project || "Unspecified project"}</span></div>
-                          <button type="button" className="outline-button" ref={editorClose} onClick={closeEditor}>Done</button></header>
+                        <header><div><h3>Edit follow-up</h3><span>{displayIdentifier} · {row.project || "Unspecified project"}</span></div>
+                          <button type="button" className="outline-button" ref={editorClose} onClick={closeEditor}>Close editor</button></header>
                         <div className="status-editor-fields">
-                          <div><label htmlFor={`${editorId}-status`}>Current project status</label>
-                            <select id={`${editorId}-status`} value={values.status} disabled={statusChoices.loading || !statusChoices.values.length}
-                              aria-invalid={Boolean(validation.status)} aria-describedby={`${editorId}-status-note`}
-                              onChange={event => setDrafts(previous => editStatusDraft(previous, row, { status: event.target.value }))}>
-                              {!statusChoices.values.includes(values.status) && <option value={values.status} disabled>{values.status || "Select status"}</option>}
-                              {statusChoices.values.map(status => <option key={status} value={status}>{status}</option>)}
-                            </select>
-                            <small id={`${editorId}-status-note`}>{validation.status || (statusChoices.loading ? "Loading status choices…" : "Applies to this vehicle-project only.")}</small>
-                            {statusChoices.error && <div className="editor-error" role="status">{statusChoices.error}<button type="button" className="text-button" onClick={() => setStatusRetry(value => value + 1)}>Retry choices</button></div>}
+                          <div className="project-editor-fields" role="group" aria-labelledby={`${editorId}-project-heading`}>
+                            <h4 id={`${editorId}-project-heading`}>Project fields</h4>
+                            <div><label htmlFor={`${editorId}-status`}>Current status</label>
+                              <select id={`${editorId}-status`} value={values.status} disabled={statusChoices.loading || !statusChoices.values.length}
+                                aria-invalid={Boolean(validation.status)} aria-describedby={`${editorId}-status-note`}
+                                onChange={event => setDrafts(previous => editStatusDraft(previous, row, { status: event.target.value }))}>
+                                {!statusChoices.values.includes(values.status) && <option value={values.status} disabled>{values.status || "Select status"}</option>}
+                                {statusChoices.values.map(status => <option key={status} value={status}>{status}</option>)}
+                              </select>
+                              <small id={`${editorId}-status-note`} className={validation.status ? "field-error" : undefined}>{validation.status || (statusChoices.loading ? "Loading status choices…" : "Applies to this project only.")}</small>
+                              {statusChoices.error && <div className="editor-error" role="status">{statusChoices.error}<button type="button" className="text-button" onClick={() => setStatusRetry(value => value + 1)}>Retry choices</button></div>}
+                            </div>
+                            <div><label htmlFor={`${editorId}-operational`}>% Operational</label>
+                              <select id={`${editorId}-operational`} value={isFunctionalPartial(values.status) ? values.operational ?? "" : ""}
+                                disabled={!isFunctionalPartial(values.status)} aria-invalid={Boolean(validation.operational)} aria-describedby={`${editorId}-operational-note`}
+                                onChange={event => setDrafts(previous => editStatusDraft(previous, row, { operational: event.target.value || null }))}>
+                                <option value="">{isFunctionalPartial(values.status) ? "Select %" : "Not applicable"}</option>
+                                {isFunctionalPartial(values.status) && values.operational && !OPERATIONAL_VALUES.some(value => value === values.operational)
+                                  && <option value={values.operational} disabled>{values.operational}</option>}
+                                {OPERATIONAL_VALUES.map(value => <option key={value} value={value}>{value}</option>)}
+                              </select>
+                              <small id={`${editorId}-operational-note`} className={validation.operational ? "field-error" : undefined}>{validation.operational || (isFunctionalPartial(values.status) ? "Required for Functional Partial." : "Cleared when another status is saved.")}</small>
+                            </div>
                           </div>
-                          <div><label htmlFor={`${editorId}-operational`}>% Operational</label>
-                            <select id={`${editorId}-operational`} value={isFunctionalPartial(values.status) ? values.operational ?? "" : ""}
-                              disabled={!isFunctionalPartial(values.status)} aria-invalid={Boolean(validation.operational)} aria-describedby={`${editorId}-operational-note`}
-                              onChange={event => setDrafts(previous => editStatusDraft(previous, row, { operational: event.target.value || null }))}>
-                              <option value="">{isFunctionalPartial(values.status) ? "Select %" : "Not applicable"}</option>
-                              {isFunctionalPartial(values.status) && values.operational && !OPERATIONAL_VALUES.some(value => value === values.operational)
-                                && <option value={values.operational} disabled>{values.operational}</option>}
-                              {OPERATIONAL_VALUES.map(value => <option key={value} value={value}>{value}</option>)}
-                            </select>
-                            <small id={`${editorId}-operational-note`} className={validation.operational ? "field-error" : undefined}>{validation.operational || (isFunctionalPartial(values.status) ? "Required for Functional Partial." : "Cleared when another status is saved.")}</small>
-                          </div>
-                          <div className="shared-comment-field"><label htmlFor={`${editorId}-comment`}>Vehicle comment <span>Shared across all projects</span></label>
+                          <div className="shared-comment-field"><label htmlFor={`${editorId}-comment`}>Vehicle comment</label>
+                            <p id={`${editorId}-comment-scope`}>Shared across all projects for this vehicle.</p>
                             <textarea id={`${editorId}-comment`} rows={4} value={commentReady ? commentValue ?? "" : ""} disabled={!commentReady}
-                              placeholder={commentReady ? "Add or complete the vehicle comment…" : "Loading existing comment…"} aria-describedby={`${editorId}-comment-note`}
+                              placeholder={commentReady ? "Add a vehicle comment…" : commentState.key === row.vehicleKey && commentState.error ? "Comment unavailable" : "Loading existing comment…"} aria-describedby={`${editorId}-comment-scope ${editorId}-comment-note`}
                               onChange={event => setCommentDrafts(previous => editCommentDraft(previous, row, commentState.value, event.target.value))} />
                             <small id={`${editorId}-comment-note`}>{sharedComment ? "Unsaved comment · visible from every project of this vehicle." : "Existing text is preserved unless you edit it. Saved once per vehicle."}</small>
                             {commentState.key === row.vehicleKey && commentState.error && <div className="editor-error" role="status">{commentState.error}<button type="button" className="text-button" onClick={() => setCommentRetry(value => value + 1)}>Retry comment</button></div>}
                           </div>
                         </div>
-                        <footer><span>Changes stay in draft until you select Save changes.</span><span>Status and commissioning dates are independent.</span></footer>
+                        <footer>Closing keeps your draft. Select <strong>Save changes</strong> to apply it.</footer>
                       </section>}</td></tr>
                       <tr className="detail-row" id={timelineId} hidden={!isExpanded}><td colSpan={8}>{isExpanded && <Timeline row={row} dates={dates} today={today} />}</td></tr>
                     </Fragment>
@@ -782,13 +832,14 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
         </div>
         <nav className="page-controls" aria-label="Commissioning pages">
           <span role="status">{loading && !reviewingDrafts ? "Loading page…" : `Page ${pageIndex + 1} · ${visible.length} ${reviewingDrafts ? "modified records" : "records shown"}`}</span>
-          <div><button type="button" className="outline-button" disabled={!canPrevious} onClick={() => changePage(-1)}>Previous</button><button type="button" className="outline-button" disabled={!canNext} onClick={() => changePage(1)}>Next</button></div>
+          <div><button type="button" className="outline-button previous-page" disabled={!canPrevious} onClick={() => changePage(-1)}><span className="chevron" aria-hidden="true" />Previous</button><button type="button" className="outline-button next-page" disabled={!canNext} onClick={() => changePage(1)}>Next<span className="chevron" aria-hidden="true" /></button></div>
         </nav>
-        <div className="table-footnote"><span>Durations use calendar days, end − start.</span><span>Ongoing commissioning uses today. Real end stays empty.</span></div>
+        </section>
 
         {draftRows.length > 0 && <section className="draft-footer" aria-label="Unsaved commissioning changes">
-          <div className="draft-summary"><strong role="status">{saving ? `Saving ${saveProgress.completed} of ${saveProgress.total} updates…` : `${draftRows.length} modified ${draftRows.length === 1 ? "record" : "records"}`}</strong>
-            <span>{dateCount} dates · {statusCount} statuses / percentages · {commentDrafts.size} shared comments</span>
+          <div className="draft-summary"><strong role="status">{saving ? `Saving ${saveProgress.completed} of ${saveProgress.total} updates…` : `${draftRows.length} ${draftRows.length === 1 ? "follow-up" : "follow-ups"} with unsaved changes`}</strong>
+            <span>{draftBreakdown}</span>
+            {saving && <progress value={saveProgress.completed} max={saveProgress.total} aria-label="Commissioning save progress" />}
             {hiddenDrafts > 0 && !reviewingDrafts && <button type="button" className="text-button" onClick={reviewDrafts}>{hiddenDrafts} modified {hiddenDrafts === 1 ? "follow-up hidden" : "follow-ups hidden"} · Review drafts</button>}
             {invalidDrafts > 0 && <span className="draft-validation" role="alert">Correct dates or required percentages in {invalidDrafts} modified {invalidDrafts === 1 ? "record" : "records"}.</span>}
           </div>
