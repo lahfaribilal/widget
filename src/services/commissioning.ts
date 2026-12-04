@@ -1,0 +1,359 @@
+import type { ObjectSet } from "@osdk/client";
+import type { VehicleManagementByProjectTable1 } from "@custom-widget/sdk";
+
+export const PAGE_SIZE = 50;
+const FACET_LIMIT = 10_000;
+export type PopulationSource = ObjectSet<VehicleManagementByProjectTable1>;
+
+export const DATE_FIELDS = [
+  "comInTheory",
+  "comOutTheory",
+  "comInReal",
+  "comOutReal",
+] as const;
+
+export type DateField = (typeof DATE_FIELDS)[number];
+export type CommissioningDates = Record<DateField, string | null>;
+
+export const DATE_LABELS: Record<DateField, string> = {
+  comInTheory: "Com In Theory",
+  comOutTheory: "Com Out Theory",
+  comInReal: "Com In Real",
+  comOutReal: "Com Out Real",
+};
+
+export const PROJECT_FIELDS = [
+  "pkLink", "vin", "projectConecned", "status", "_Operationnal",
+  ...DATE_FIELDS,
+] as const;
+
+export interface ProjectRecord {
+  $primaryKey: string;
+  pkLink?: string | null;
+  vin?: string | null;
+  projectConecned?: string | null;
+  status?: string | null;
+  _Operationnal?: string | null;
+  comInTheory?: string | null;
+  comOutTheory?: string | null;
+  comInReal?: string | null;
+  comOutReal?: string | null;
+}
+
+export interface CommissioningRow {
+  key: string;
+  vehicleKey: string;
+  vin: string;
+  project: string;
+  status: string;
+  operational: string | null;
+  dates: CommissioningDates;
+}
+
+export interface ProjectPage {
+  data: readonly ProjectRecord[];
+  nextPageToken?: string;
+}
+
+export interface CommissioningPage {
+  rows: CommissioningRow[];
+  nextPageToken?: string;
+}
+
+export interface FilterOption {
+  value: string;
+  count: number;
+}
+
+export interface PopulationOptions {
+  projects: FilterOption[];
+  statuses: FilterOption[];
+  limited: boolean;
+}
+
+export interface PopulationCounts {
+  associations: number;
+  vehicles: number;
+}
+export type DateErrors = Partial<Record<DateField, string>>;
+
+export interface DateDraft {
+  base: CommissioningRow;
+  dates: CommissioningDates;
+}
+
+export interface PopulationFilters {
+  search: string;
+  projects: string[];
+  statuses: string[];
+  unfinishedOnly: boolean;
+}
+
+export const EMPTY_FILTERS: PopulationFilters = {
+  search: "", projects: [], statuses: [], unfinishedOnly: false,
+};
+
+const DAY_MS = 86_400_000;
+
+/** Interpret ontology Dates as calendar dates, independently of DST and time zone. */
+export function dayNumber(value: string | null | undefined): number | null {
+  if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const date = new Date(`${value}T00:00:00.000Z`);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 10) !== value) return null;
+  return date.getTime() / DAY_MS;
+}
+
+export function daysBetween(start: string | null, end: string | null): number | null {
+  const first = dayNumber(start);
+  const last = dayNumber(end);
+  return first === null || last === null ? null : last - first;
+}
+
+export function dateFromDay(day: number): string {
+  return new Date(day * DAY_MS).toISOString().slice(0, 10);
+}
+
+export function localToday(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+}
+
+export function formatDate(value: string | null, includeYear = true): string {
+  const day = dayNumber(value);
+  if (day === null) return value || "Not set";
+  return new Intl.DateTimeFormat("en-GB", {
+    day: "2-digit", month: "short", year: includeYear ? "numeric" : undefined,
+    timeZone: "UTC",
+  }).format(new Date(day * DAY_MS));
+}
+
+export function validateDates(dates: CommissioningDates, today: string): DateErrors {
+  if (dayNumber(today) === null) throw new Error("Today must be a valid YYYY-MM-DD date.");
+  const errors: DateErrors = {};
+  for (const field of DATE_FIELDS) {
+    if (dates[field] && dayNumber(dates[field]) === null) errors[field] = "Enter a valid calendar date.";
+  }
+  for (const [start, end] of [
+    ["comInTheory", "comOutTheory"], ["comInReal", "comOutReal"],
+  ] as const) {
+    const duration = daysBetween(dates[start], dates[end]);
+    if (duration !== null && duration < 0) {
+      errors[start] = "Start must be on or before end.";
+      errors[end] = "End must be on or after start.";
+    }
+  }
+  for (const field of ["comInReal", "comOutReal"] as const) {
+    if (dayNumber(dates[field]) !== null && dates[field]! > today) {
+      errors[field] = "Real date cannot be in the future.";
+    }
+  }
+  return errors;
+}
+
+export interface Assessment {
+  phase: "Completed" | "Ongoing" | "Not started";
+  tone: "green" | "yellow" | "orange" | "blue" | "neutral" | "invalid";
+  label: string;
+  detail: string;
+  theoryDuration: number | null;
+  realDuration: number | null;
+  endDelay: number | null;
+  startDelay: number | null;
+  warnings: string[];
+  errors: DateErrors;
+}
+
+export function assessCommissioning(dates: CommissioningDates, today: string): Assessment {
+  const errors = validateDates(dates, today);
+  const completed = Boolean(dates.comOutReal);
+  const started = Boolean(dates.comInReal);
+  const theoryDuration = daysBetween(dates.comInTheory, dates.comOutTheory);
+  const realDuration = started ? daysBetween(dates.comInReal, dates.comOutReal || today) : null;
+  const warnings: string[] = [];
+  if (!dates.comInTheory) warnings.push("Theory start missing");
+  if (!dates.comOutTheory) warnings.push("Theory end missing");
+  if (completed && !started) warnings.push("Real start missing");
+
+  const result: Assessment = {
+    phase: completed ? "Completed" : started ? "Ongoing" : "Not started",
+    tone: "neutral", label: "Not assessable", detail: "Comparison unavailable",
+    theoryDuration: theoryDuration !== null && theoryDuration >= 0 ? theoryDuration : null,
+    realDuration: realDuration !== null && realDuration >= 0 ? realDuration : null,
+    endDelay: completed || started ? daysBetween(dates.comOutTheory, dates.comOutReal || today) : null,
+    startDelay: started ? daysBetween(dates.comInTheory, dates.comInReal) : null,
+    warnings, errors,
+  };
+
+  if (Object.keys(errors).length) return { ...result, tone: "invalid", label: "Check dates", detail: "Correct the highlighted fields" };
+  if (!completed && !started) {
+    const delay = daysBetween(dates.comInTheory, today);
+    if (delay !== null && delay > 0) {
+      return { ...result, tone: "blue", label: "Start overdue", detail: `Planned start +${delay} d`, startDelay: delay };
+    }
+    return {
+      ...result, tone: dates.comInTheory ? "blue" : "neutral",
+      label: dates.comInTheory ? "Planned" : "Dates to complete",
+      detail: dates.comInTheory ? `Start ${formatDate(dates.comInTheory)}` : "Commissioning dates not set",
+    };
+  }
+  if (completed && !dates.comOutTheory) {
+    return { ...result, tone: "green", label: "On time", detail: "Theory end missing · KPI fallback" };
+  }
+  if (completed && dates.comOutReal! <= dates.comOutTheory!) {
+    return { ...result, tone: "green", label: "On time", detail: "Real end within Theory end" };
+  }
+  if (!completed && dates.comOutTheory && today <= dates.comOutTheory) {
+    return { ...result, tone: "blue", label: "Within Theory end", detail: "As of today" };
+  }
+  if (!dates.comOutTheory) return { ...result, detail: "As of today · Theory end missing" };
+  const suffix = completed ? "" : " · as of today";
+  if (result.theoryDuration === null || result.realDuration === null) {
+    return { ...result, label: "Late", detail: `Duration unavailable${suffix}` };
+  }
+  const exceeded = result.realDuration > result.theoryDuration;
+  return {
+    ...result, tone: exceeded ? "orange" : "yellow", label: "Late",
+    detail: `Duration ${exceeded ? "exceeded" : "respected"}${suffix}`,
+  };
+}
+
+type StringCondition = { $eq: string } | { $isNull: true } | { $startsWith: string };
+export type PopulationCondition =
+  | { projectConecned: StringCondition }
+  | { status: StringCondition }
+  | { vin: StringCondition }
+  | { pkLink: StringCondition }
+  | { comOutReal: { $isNull: true } }
+  | { $and: PopulationCondition[] }
+  | { $or: PopulationCondition[] };
+
+export function populationFilterKey(filters: PopulationFilters): string {
+  return JSON.stringify([
+    filters.search.trim().toLowerCase(),
+    [...filters.projects].sort(),
+    [...filters.statuses].sort(),
+    filters.unfinishedOnly,
+  ]);
+}
+
+export function buildPopulationFilter(filters: PopulationFilters): PopulationCondition | undefined {
+  const conditions: PopulationCondition[] = [];
+  if (filters.projects.length) {
+    conditions.push({ $or: filters.projects.flatMap<PopulationCondition>(value => value
+      ? [{ projectConecned: { $eq: value } }]
+      : [{ projectConecned: { $isNull: true } }, { projectConecned: { $eq: "" } }]) });
+  }
+  if (filters.statuses.length) {
+    conditions.push({ $or: filters.statuses.flatMap<PopulationCondition>(value => value
+      ? [{ status: { $eq: value } }]
+      : [{ status: { $isNull: true } }, { status: { $eq: "" } }]) });
+  }
+  const search = filters.search.trim();
+  if (search) conditions.push({ $or: [{ vin: { $startsWith: search } }, { pkLink: { $startsWith: search } }] });
+  if (filters.unfinishedOnly) conditions.push({ comOutReal: { $isNull: true } });
+  return conditions.length ? { $and: conditions } : undefined;
+}
+
+function filteredPopulation(source: PopulationSource, filters: PopulationFilters): PopulationSource {
+  const condition = buildPopulationFilter(filters);
+  return condition ? source.where(condition) : source;
+}
+
+export function normalizeProjectPage(page: ProjectPage): CommissioningPage {
+  const records = new Map<string, CommissioningRow>();
+  for (const record of page.data) {
+    if (!record.$primaryKey) throw new Error("A vehicle-project record has no primary key.");
+    records.set(record.$primaryKey, {
+      key: record.$primaryKey,
+      vehicleKey: record.pkLink ?? "",
+      vin: record.vin ?? "",
+      project: record.projectConecned ?? "",
+      status: record.status ?? "",
+      operational: record._Operationnal ?? null,
+      dates: {
+        comInTheory: record.comInTheory || null,
+        comOutTheory: record.comOutTheory || null,
+        comInReal: record.comInReal || null,
+        comOutReal: record.comOutReal || null,
+      },
+    });
+  }
+  return { rows: [...records.values()], nextPageToken: page.nextPageToken };
+}
+
+/** Fetch one requested page. Subsequent pages require explicit navigation. */
+export async function loadPopulationPage(
+  source: PopulationSource, filters: PopulationFilters, cursor: string | undefined, signal: AbortSignal,
+): Promise<CommissioningPage> {
+  signal.throwIfAborted();
+  const page = await filteredPopulation(source, filters).fetchPage({
+    $select: [...PROJECT_FIELDS],
+    $pageSize: PAGE_SIZE,
+    $nextPageToken: cursor,
+    $orderBy: { vin: "asc", projectConecned: "asc", pk: "asc" },
+    $snapshot: true,
+  });
+  signal.throwIfAborted();
+  if (cursor && page.nextPageToken === cursor) throw new Error("Population query returned a repeated page token. Reload the results.");
+  return normalizeProjectPage(page);
+}
+
+function combineOptions(groups: Array<{ value: string | null | undefined; count: number }>): FilterOption[] {
+  const options = new Map<string, number>();
+  for (const group of groups) {
+    const value = group.value ?? "";
+    options.set(value, (options.get(value) ?? 0) + group.count);
+  }
+  return [...options].map(([value, count]) => ({ value, count })).sort((a, b) => a.value.localeCompare(b.value));
+}
+
+/** Facets cover the entire bound population and are independent of table pages. */
+export async function loadPopulationOptions(source: PopulationSource, signal: AbortSignal): Promise<PopulationOptions> {
+  signal.throwIfAborted();
+  const [projects, statuses] = await Promise.all([
+    source.aggregate({
+      $select: { $count: "unordered" },
+      $groupBy: { projectConecned: { $exact: { $limit: FACET_LIMIT, $includeNullValue: true } } },
+    }),
+    source.aggregate({
+      $select: { $count: "unordered" },
+      $groupBy: { status: { $exact: { $limit: FACET_LIMIT, $includeNullValue: true } } },
+    }),
+  ]);
+  signal.throwIfAborted();
+  return {
+    projects: combineOptions(projects.map(group => ({ value: group.$group.projectConecned, count: group.$count }))),
+    statuses: combineOptions(statuses.map(group => ({ value: group.$group.status, count: group.$count }))),
+    limited: projects.length >= FACET_LIMIT || statuses.length >= FACET_LIMIT,
+  };
+}
+
+/** Totals are computed by Foundry without loading the matching records. */
+export async function loadPopulationCounts(
+  source: PopulationSource, filters: PopulationFilters, signal: AbortSignal,
+): Promise<PopulationCounts> {
+  signal.throwIfAborted();
+  const result = await filteredPopulation(source, filters).aggregate({
+    $select: { $count: "unordered", "pkLink:exactDistinct": "unordered" },
+  });
+  signal.throwIfAborted();
+  return { associations: result.$count, vehicles: result.pkLink.exactDistinct };
+}
+
+export function changedDates(base: CommissioningDates, current: CommissioningDates): DateField[] {
+  return DATE_FIELDS.filter(field => base[field] !== current[field]);
+}
+
+export function editDateDraft(
+  drafts: ReadonlyMap<string, DateDraft>, row: CommissioningRow, field: DateField, value: string | null,
+): Map<string, DateDraft> {
+  const next = new Map(drafts);
+  const existing = drafts.get(row.key);
+  const base = existing?.base ?? row;
+  const dates = { ...(existing?.dates ?? base.dates), [field]: value || null };
+  if (changedDates(base.dates, dates).length) next.set(row.key, { base, dates });
+  else next.delete(row.key);
+  return next;
+}
+
+
