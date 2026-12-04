@@ -1,9 +1,26 @@
 import type { ObjectSet } from "@osdk/client";
-import type { VehicleManagementByProjectTable1 } from "@custom-widget/sdk";
+import type { VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
 
 export const PAGE_SIZE = 50;
 const FACET_LIMIT = 10_000;
 export type PopulationSource = ObjectSet<VehicleManagementByProjectTable1>;
+export type VehicleSource = ObjectSet<VmVehicleManagementMain>;
+export const VEHICLE_FIELDS = ["title", "title_", "vin", "vehicleId", "contremarque"] as const;
+
+export interface VehicleRecord {
+  title?: string | null;
+  title_?: string | null;
+  vin?: string | null;
+  vehicleId?: string | null;
+  contremarque?: string | null;
+}
+
+export const IDENTIFIER_LABELS = { vin: "VIN", vehicleId: "Vehicle ID", contremarque: "Contremarque", title_: "Title" } as const;
+export type VehicleIdentifier = keyof typeof IDENTIFIER_LABELS;
+
+export function vehicleIdentifierText(row: CommissioningRow, identifier: VehicleIdentifier): string {
+  return row[identifier] || `${IDENTIFIER_LABELS[identifier]} not available`;
+}
 
 export const DATE_FIELDS = [
   "comInTheory",
@@ -44,6 +61,10 @@ export interface CommissioningRow {
   key: string;
   vehicleKey: string;
   vin: string;
+  vehicleId: string;
+  contremarque: string;
+  title_: string;
+  vehicleFound: boolean;
   project: string;
   status: string;
   operational: string | null;
@@ -236,7 +257,7 @@ export function populationFilterKey(filters: PopulationFilters): string {
   ]);
 }
 
-export function buildPopulationFilter(filters: PopulationFilters): PopulationCondition | undefined {
+export function buildPopulationFilter(filters: PopulationFilters, vehicleKeys: readonly string[] = []): PopulationCondition | undefined {
   const conditions: PopulationCondition[] = [];
   if (filters.projects.length) {
     conditions.push({ $or: filters.projects.flatMap<PopulationCondition>(value => value
@@ -249,24 +270,62 @@ export function buildPopulationFilter(filters: PopulationFilters): PopulationCon
       : [{ status: { $isNull: true } }, { status: { $eq: "" } }]) });
   }
   const search = filters.search.trim();
-  if (search) conditions.push({ $or: [{ vin: { $startsWith: search } }, { pkLink: { $startsWith: search } }] });
+  if (search) conditions.push({ $or: [
+    { vin: { $startsWith: search } },
+    ...vehicleKeys.map<PopulationCondition>(key => ({ pkLink: { $eq: key } })),
+  ] });
   if (filters.unfinishedOnly) conditions.push({ comOutReal: { $isNull: true } });
   return conditions.length ? { $and: conditions } : undefined;
 }
 
-function filteredPopulation(source: PopulationSource, filters: PopulationFilters): PopulationSource {
-  const condition = buildPopulationFilter(filters);
+/** Search business fields across all vehicles, then match their titles to association pkLink values. */
+export async function searchVehicleKeys(source: VehicleSource, search: string, signal: AbortSignal): Promise<string[]> {
+  signal.throwIfAborted();
+  const prefix = search.trim();
+  if (!prefix) return [];
+  const matching = source.where({ $or: [
+    { vin: { $startsWith: prefix } }, { vehicleId: { $startsWith: prefix } },
+    { contremarque: { $startsWith: prefix } }, { title_: { $startsWith: prefix } },
+  ] });
+  const keys = new Set<string>();
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    signal.throwIfAborted();
+    const page = await matching.fetchPage({
+      $select: ["title"], $pageSize: PAGE_SIZE, $nextPageToken: cursor, $snapshot: true,
+    });
+    signal.throwIfAborted();
+    for (const vehicle of page.data) if (vehicle.title) keys.add(vehicle.title);
+    cursor = page.nextPageToken;
+    if (cursor && seenCursors.has(cursor)) throw new Error("Vehicle search returned a repeated page token. Reload the results.");
+    if (cursor) seenCursors.add(cursor);
+  } while (cursor);
+  return [...keys];
+}
+
+async function filteredPopulation(
+  source: PopulationSource, filters: PopulationFilters, signal: AbortSignal, vehicles?: VehicleSource,
+): Promise<PopulationSource> {
+  const keys = vehicles && filters.search.trim() ? await searchVehicleKeys(vehicles, filters.search, signal) : [];
+  signal.throwIfAborted();
+  const condition = buildPopulationFilter(filters, keys);
   return condition ? source.where(condition) : source;
 }
 
-export function normalizeProjectPage(page: ProjectPage): CommissioningPage {
+export function normalizeProjectPage(page: ProjectPage, vehicles: ReadonlyMap<string, VehicleRecord> = new Map()): CommissioningPage {
   const records = new Map<string, CommissioningRow>();
   for (const record of page.data) {
     if (!record.$primaryKey) throw new Error("A vehicle-project record has no primary key.");
+    const vehicle = record.pkLink ? vehicles.get(record.pkLink) : undefined;
     records.set(record.$primaryKey, {
       key: record.$primaryKey,
       vehicleKey: record.pkLink ?? "",
-      vin: record.vin ?? "",
+      vin: record.vin?.trim() || vehicle?.vin?.trim() || "",
+      vehicleId: vehicle?.vehicleId?.trim() || "",
+      contremarque: vehicle?.contremarque?.trim() || "",
+      title_: vehicle?.title_?.trim() || "",
+      vehicleFound: Boolean(vehicle),
       project: record.projectConecned ?? "",
       status: record.status ?? "",
       operational: record._Operationnal ?? null,
@@ -281,12 +340,44 @@ export function normalizeProjectPage(page: ProjectPage): CommissioningPage {
   return { rows: [...records.values()], nextPageToken: page.nextPageToken };
 }
 
+/** Property-based join: pkLink equals the vehicle's title; no SDK link is required. */
+export async function loadVehiclesForPage(
+  source: VehicleSource, records: readonly ProjectRecord[], signal: AbortSignal,
+): Promise<Map<string, VehicleRecord>> {
+  signal.throwIfAborted();
+  const keys = [...new Set(records.map(record => record.pkLink).filter((key): key is string => Boolean(key)))];
+  const vehicles = new Map<string, VehicleRecord>();
+  if (!keys.length) return vehicles;
+  const requested = new Set(keys);
+  const matching = source.where({ $or: keys.map(key => ({ title: { $eq: key } })) });
+  let cursor: string | undefined;
+  const seenCursors = new Set<string>();
+  do {
+    signal.throwIfAborted();
+    const page = await matching.fetchPage({
+      $select: [...VEHICLE_FIELDS], $pageSize: PAGE_SIZE, $nextPageToken: cursor, $snapshot: true,
+    });
+    signal.throwIfAborted();
+    for (const vehicle of page.data) {
+      if (!vehicle.title || !requested.has(vehicle.title)) continue;
+      if (vehicles.has(vehicle.title)) throw new Error("Multiple vehicles match the same vehicle-project reference. Check vehicle title uniqueness.");
+      vehicles.set(vehicle.title, vehicle);
+    }
+    cursor = page.nextPageToken;
+    if (cursor && seenCursors.has(cursor)) throw new Error("Vehicle lookup returned a repeated page token. Reload the results.");
+    if (cursor) seenCursors.add(cursor);
+  } while (cursor);
+  return vehicles;
+}
+
 /** Fetch one requested page. Subsequent pages require explicit navigation. */
 export async function loadPopulationPage(
   source: PopulationSource, filters: PopulationFilters, cursor: string | undefined, signal: AbortSignal,
+  vehicleSource?: VehicleSource,
 ): Promise<CommissioningPage> {
   signal.throwIfAborted();
-  const page = await filteredPopulation(source, filters).fetchPage({
+  const population = await filteredPopulation(source, filters, signal, vehicleSource);
+  const page = await population.fetchPage({
     $select: [...PROJECT_FIELDS],
     $pageSize: PAGE_SIZE,
     $nextPageToken: cursor,
@@ -295,7 +386,9 @@ export async function loadPopulationPage(
   });
   signal.throwIfAborted();
   if (cursor && page.nextPageToken === cursor) throw new Error("Population query returned a repeated page token. Reload the results.");
-  return normalizeProjectPage(page);
+  const vehicles = vehicleSource ? await loadVehiclesForPage(vehicleSource, page.data, signal) : undefined;
+  signal.throwIfAborted();
+  return normalizeProjectPage(page, vehicles);
 }
 
 function combineOptions(groups: Array<{ value: string | null | undefined; count: number }>): FilterOption[] {
@@ -331,9 +424,11 @@ export async function loadPopulationOptions(source: PopulationSource, signal: Ab
 /** Totals are computed by Foundry without loading the matching records. */
 export async function loadPopulationCounts(
   source: PopulationSource, filters: PopulationFilters, signal: AbortSignal,
+  vehicleSource?: VehicleSource,
 ): Promise<PopulationCounts> {
   signal.throwIfAborted();
-  const result = await filteredPopulation(source, filters).aggregate({
+  const population = await filteredPopulation(source, filters, signal, vehicleSource);
+  const result = await population.aggregate({
     $select: { $count: "unordered", "pkLink:exactDistinct": "unordered" },
   });
   signal.throwIfAborted();

@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import { VehicleManagementByProjectTable1 } from "@custom-widget/sdk";
+import { VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
 import { FoundryWidget, useFoundryWidgetContext } from "@osdk/widget.client-react";
 import MainConfig from "./main.config.js";
 import { client } from "./client.js";
@@ -7,15 +7,16 @@ import { Fragment, useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   DATE_LABELS, EMPTY_FILTERS, PAGE_SIZE, assessCommissioning, changedDates, dateFromDay,
   dayNumber, editDateDraft, formatDate, loadPopulationPage, loadPopulationOptions,
-  loadPopulationCounts, localToday, populationFilterKey,
+  loadPopulationCounts, localToday, populationFilterKey, IDENTIFIER_LABELS, vehicleIdentifierText,
   validateDates, type CommissioningDates, type CommissioningRow, type DateDraft,
   type DateField, type FilterOption, type PopulationFilters, type PopulationSource,
-  type PopulationCounts, type PopulationOptions,
+  type PopulationCounts, type PopulationOptions, type VehicleSource, type VehicleIdentifier,
 } from "./services/commissioning.js";
 import "./widget.css";
 
 interface WidgetProps {
   source?: PopulationSource;
+  vehicleSource?: VehicleSource;
   todayReference?: string;
   hostError?: string;
   onOpenVehicle?: (row: CommissioningRow) => void;
@@ -194,7 +195,7 @@ interface PageState {
   error: string;
 }
 
-export function CommissioningWidget({ source, todayReference, hostError, onOpenVehicle }: WidgetProps) {
+export function CommissioningWidget({ source, vehicleSource, todayReference, hostError, onOpenVehicle }: WidgetProps) {
   const [drafts, setDrafts] = useState(new Map<string, DateDraft>());
   const [filters, setFilters] = useState({ ...EMPTY_FILTERS });
   const [request, setRequest] = useState<PageRequest>(() => ({ source, filters, cursors: [undefined], index: 0 }));
@@ -207,7 +208,7 @@ export function CommissioningWidget({ source, todayReference, hostError, onOpenV
   }>({ error: "" });
   const [optionsRetry, setOptionsRetry] = useState(0);
   const [countsRetry, setCountsRetry] = useState(0);
-  const [identifier, setIdentifier] = useState<"vin" | "vehicleKey">("vin");
+  const [identifier, setIdentifier] = useState<VehicleIdentifier>("vin");
   const [expanded, setExpanded] = useState(new Set<string>());
   const [reviewingDrafts, setReviewingDrafts] = useState(false);
   const [draftPage, setDraftPage] = useState(0);
@@ -238,7 +239,7 @@ export function CommissioningWidget({ source, todayReference, hostError, onOpenV
       return () => controller.abort();
     }
     setPageState({ request, phase: "loading", rows: [], error: "" });
-    loadPopulationPage(request.source, request.filters, request.cursors[request.index], controller.signal).then(result => {
+    loadPopulationPage(request.source, request.filters, request.cursors[request.index], controller.signal, vehicleSource).then(result => {
       if (controller.signal.aborted) return;
       setPageState({ request, phase: "loaded", ...result, error: "" });
       const region = root.current?.querySelector(".table-region");
@@ -248,7 +249,7 @@ export function CommissioningWidget({ source, todayReference, hostError, onOpenV
       setPageState({ request, phase: "failed", rows: [], error: error instanceof Error ? error.message : "The population query failed." });
     });
     return () => controller.abort();
-  }, [request, source]);
+  }, [request, source, vehicleSource]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -268,13 +269,13 @@ export function CommissioningWidget({ source, todayReference, hostError, onOpenV
     const countFilters = request.filters;
     setCountsState({ source: countSource, filters: countFilters, error: "" });
     if (!countSource || countSource !== source) return () => controller.abort();
-    loadPopulationCounts(countSource, countFilters, controller.signal).then(value => {
+    loadPopulationCounts(countSource, countFilters, controller.signal, vehicleSource).then(value => {
       if (!controller.signal.aborted) setCountsState({ source: countSource, filters: countFilters, value, error: "" });
     }).catch(error => {
       if (!controller.signal.aborted) setCountsState({ source: countSource, filters: countFilters, error: error instanceof Error ? error.message : "Population totals could not be loaded." });
     });
     return () => controller.abort();
-  }, [request.source, request.filters, source, countsRetry]);
+  }, [request.source, request.filters, source, countsRetry, vehicleSource]);
 
   useEffect(() => {
     function closeMenus(event: Event) {
@@ -296,7 +297,7 @@ export function CommissioningWidget({ source, todayReference, hostError, onOpenV
   const visible = useMemo(() => {
     if (!reviewingDrafts) return currentPage ? pageState.rows : [];
     const edited = [...drafts.values()].map(draft => draft.base);
-    edited.sort((a, b) => (a.vin || a.vehicleKey).localeCompare(b.vin || b.vehicleKey) || a.project.localeCompare(b.project) || a.key.localeCompare(b.key));
+    edited.sort((a, b) => (a.vin || a.vehicleId || a.contremarque || a.title_).localeCompare(b.vin || b.vehicleId || b.contremarque || b.title_) || a.project.localeCompare(b.project) || a.key.localeCompare(b.key));
     return edited.slice(reviewPage * PAGE_SIZE, (reviewPage + 1) * PAGE_SIZE);
   }, [currentPage, pageState.rows, drafts, reviewingDrafts, reviewPage]);
   const visibleKeys = new Set(visible.map(row => row.key));
@@ -362,7 +363,7 @@ export function CommissioningWidget({ source, todayReference, hostError, onOpenV
           <FilterMenu label="Statuses" options={options?.statuses ?? NO_OPTIONS} selected={filters.statuses} loading={!options && !optionsError}
             onChange={statuses => { setFilters(previous => ({ ...previous, statuses })); setReviewingDrafts(false); }} />
           <label className="filter-field vehicle-search"><span className="field-label">Vehicle</span>
-            <input type="search" placeholder="Search VIN or vehicle key prefix" value={filters.search}
+            <input type="search" placeholder="Search VIN, Vehicle ID, Contremarque or Title prefix" value={filters.search}
               onChange={event => { setFilters(previous => ({ ...previous, search: event.target.value })); setReviewingDrafts(false); }} />
           </label>
           <button type="button" className="text-button reset-filters" onClick={() => { setFilters({ ...EMPTY_FILTERS }); setReviewingDrafts(false); }}>Reset filters</button>
@@ -416,7 +417,9 @@ export function CommissioningWidget({ source, todayReference, hostError, onOpenV
             <colgroup><col className="context-column" /><col className="status-column" /><col className="assessment-column" /><col className="basis-column" /><col className="date-column" /><col className="date-column" /><col className="duration-column" /><col className="actions-column" /></colgroup>
             <thead><tr>
               <th scope="col" className="context-heading">Vehicle / project
-                <select aria-label="Vehicle identifier" value={identifier} onChange={event => setIdentifier(event.target.value as "vin" | "vehicleKey")}><option value="vin">VIN</option><option value="vehicleKey">Vehicle key</option></select>
+                <select aria-label="Vehicle identifier" value={identifier} onChange={event => setIdentifier(event.target.value as VehicleIdentifier)}>
+                  {(Object.keys(IDENTIFIER_LABELS) as VehicleIdentifier[]).map(value => <option key={value} value={value}>{IDENTIFIER_LABELS[value]}</option>)}
+                </select>
               </th>
               <th scope="col">Current project<br />status</th><th scope="col">Delivery assessment</th>
               <th scope="col"><span className="sr-only">Theory or Real</span></th><th scope="col">Start</th><th scope="col">End</th>
@@ -436,7 +439,7 @@ export function CommissioningWidget({ source, todayReference, hostError, onOpenV
                   const dirty = Boolean(draft);
                   const isExpanded = expanded.has(row.key);
                   const timelineId = `timeline-${encodeURIComponent(row.key)}`;
-                  const displayIdentifier = row[identifier] || row.vin || row.vehicleKey || "Unlinked vehicle";
+                  const displayIdentifier = vehicleIdentifierText(row, identifier);
                   const context = `${displayIdentifier}, ${row.project || "Unspecified project"}`;
                   const pendingCompletion = filters.unfinishedOnly && !draft?.base.dates.comOutReal && Boolean(draft && dates.comOutReal);
                   const dateCell = (field: DateField) => <DateCell key={field} field={field} value={dates[field]} today={today}
@@ -446,10 +449,11 @@ export function CommissioningWidget({ source, todayReference, hostError, onOpenV
                     <Fragment key={row.key}>
                       <tr className="theory-row" data-tone={assessment.tone}>
                         <td rowSpan={2} className="vehicle-context">
-                          <button type="button" className="vehicle-link" disabled={!row.vehicleKey || !onOpenVehicle}
-                            title={!onOpenVehicle ? "Vehicle navigation is available when connected to Workshop." : !row.vehicleKey ? "Vehicle link missing" : "Open Vehicle Project"}
+                          <button type="button" className="vehicle-link" disabled={!row.vehicleFound || !onOpenVehicle}
+                            title={!onOpenVehicle ? "Vehicle navigation is available when connected to Workshop." : !row.vehicleFound ? "Linked vehicle unavailable" : "Open Vehicle Project"}
                             onClick={() => onOpenVehicle?.(row)}>{displayIdentifier}<span aria-hidden="true">↗</span></button>
-                          {identifier === "vehicleKey" && row.vin && <span className="vehicle-secondary">{row.vin}</span>}
+                          {identifier !== "vin" && row.vin && <span className="vehicle-secondary">{row.vin}</span>}
+                          {!row.vehicleFound && <span className="vehicle-secondary">{row.vehicleKey ? "Linked vehicle unavailable" : "Vehicle reference missing"}</span>}
                           <div className="project-context"><span className="project-label">{row.project || "Unspecified project"}</span>{dirty && <span className="edited-label">Edited</span>}</div>
                         </td>
                         <td rowSpan={2} className="project-status"><span className={`status-pill ${statusAppearance(row.status)}`}>{row.status || "No status"}</span>
@@ -505,6 +509,7 @@ function ConnectedCommissioning() {
   const { parameters, emitEvent } = useWidgetContext();
   const population = parameters.values.population?.objectSet;
   const ready = parameters.state === "loaded" || parameters.state === "reloading";
+  const vehicleSource = useMemo(() => client(VmVehicleManagementMain), []);
   const source = useMemo(() => {
     if (!ready) return undefined;
     return population ?? client(VehicleManagementByProjectTable1);
@@ -513,6 +518,7 @@ function ConnectedCommissioning() {
   return (
     <CommissioningWidget
       source={source}
+      vehicleSource={vehicleSource}
       todayReference={parameters.values.today}
       hostError={parameters.state === "failed" ? "Workshop parameters could not be loaded. Check the widget bindings." : undefined}
       onOpenVehicle={row => emitEvent("openVehicleProject", {

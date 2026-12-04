@@ -4,6 +4,8 @@ import { readFileSync } from "node:fs";
 import {
   EMPTY_FILTERS, PAGE_SIZE, PROJECT_FIELDS, assessCommissioning, dayNumber, daysBetween, editDateDraft,
   buildPopulationFilter, loadPopulationPage, loadPopulationOptions, loadPopulationCounts, normalizeProjectPage, populationFilterKey, validateDates,
+  loadVehiclesForPage, searchVehicleKeys, VEHICLE_FIELDS, IDENTIFIER_LABELS, vehicleIdentifierText,
+  type VehicleRecord, type VehicleSource,
   type CommissioningDates, type CommissioningRow, type ProjectRecord, type PopulationCondition, type PopulationSource,
 } from "../src/services/commissioning.ts";
 
@@ -17,7 +19,7 @@ function dates(values: Partial<CommissioningDates>): CommissioningDates {
 }
 
 function row(key: string, values: Partial<CommissioningDates> = {}): CommissioningRow {
-  return { key, vehicleKey: "shared-vehicle", vin: "SAMPLE-VIN", project: key, status: "Customer Usage", operational: null, dates: dates(values) };
+  return { key, vehicleKey: "shared-vehicle", vin: "SAMPLE-VIN", vehicleId: "", contremarque: "", title_: "", vehicleFound: false, project: key, status: "Customer Usage", operational: null, dates: dates(values) };
 }
 
 test("calendar durations exclude an inclusive day and remain stable across DST", () => {
@@ -259,10 +261,10 @@ test("an empty or short page retains its cursor for manual navigation", async ()
 });
 
 test("query properties match the supplied schema and its unstarted association remains eligible", async () => {
-  const schema = JSON.parse(readFileSync(new URL("../../docs/vehicle-management-by-project-table1/schema.json", import.meta.url), "utf8"));
+  const schema = JSON.parse(readFileSync(new URL("../../docs/vehicle-management-by-project/schema.json", import.meta.url), "utf8"));
   const available = new Set(schema.properties.map((property: { apiName: string }) => property.apiName));
   for (const field of [...PROJECT_FIELDS, "pk"]) assert.ok(available.has(field), `Unknown property ${field}`);
-  const sample = JSON.parse(readFileSync(new URL("../../docs/vehicle-management-by-project-table1/sample.json", import.meta.url), "utf8"));
+  const sample = JSON.parse(readFileSync(new URL("../../docs/vehicle-management-by-project/sample.json", import.meta.url), "utf8"));
   const result = await loadPopulationPage(mockSource([{ ...sample, $primaryKey: sample.pk }], []), { ...EMPTY_FILTERS, unfinishedOnly: true }, undefined, signal());
   assert.equal(result.rows[0].vehicleKey, sample.pkLink);
   assert.equal(result.rows[0].project, sample.projectConecned);
@@ -320,4 +322,186 @@ test("unfinished filtering includes unstarted associations and retains an unsave
   assert.deepEqual(refreshed.rows.map(item => item.key), ["unstarted", "ongoing"]);
   assert.equal(drafts.get("ongoing")!.dates.comOutReal, today);
   assert.equal(drafts.get("ongoing")!.base.status, ongoing.status);
+});
+
+function mockVehicles(pages: Array<{ data: VehicleRecord[]; nextPageToken?: string }>, conditions: unknown[], calls: MockOptions[]): VehicleSource {
+  return {
+    where(condition: unknown) {
+      conditions.push(condition);
+      return {
+        async fetchPage(options: MockOptions) {
+          calls.push(options);
+          return pages[calls.length - 1];
+        },
+      };
+    },
+  } as unknown as VehicleSource;
+}
+
+test("vehicle join batches unique page references by title and follows vehicle pagination", async () => {
+  const conditions: unknown[] = [];
+  const calls: MockOptions[] = [];
+  const vehicles = mockVehicles([
+    { data: [{ title: "vehicle-a", title_: "Business title", vin: "MOTHER-VIN", vehicleId: "BUSINESS-ID", contremarque: "MARK" }], nextPageToken: "vehicle-next" },
+    { data: [{ title: "vehicle-b", vin: "SECOND-VIN" }] },
+  ], conditions, calls);
+  const projectSource = {
+    async fetchPage() {
+      return { data: [
+        { $primaryKey: "first", pkLink: "vehicle-a", vin: "OWN-VIN" },
+        { $primaryKey: "second", pkLink: "vehicle-a", vin: "  " },
+        { $primaryKey: "third", pkLink: "vehicle-b" },
+        { $primaryKey: "missing", pkLink: "unavailable-uuid" },
+        { $primaryKey: "unlinked" },
+      ], nextPageToken: "project-next" };
+    },
+  } as unknown as PopulationSource;
+  const result = await loadPopulationPage(projectSource, EMPTY_FILTERS, undefined, signal(), vehicles);
+  assert.deepEqual(conditions, [{ $or: [
+    { title: { $eq: "vehicle-a" } }, { title: { $eq: "vehicle-b" } }, { title: { $eq: "unavailable-uuid" } },
+  ] }]);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].$select, VEHICLE_FIELDS);
+  assert.equal(calls[0].$pageSize, PAGE_SIZE);
+  assert.equal(calls[0].$snapshot, true);
+  assert.equal(calls[1].$nextPageToken, "vehicle-next");
+  assert.equal(result.nextPageToken, "project-next");
+  assert.equal(result.rows.length, 5);
+  assert.equal(result.rows[0].vin, "OWN-VIN");
+  assert.equal(result.rows[1].vin, "MOTHER-VIN");
+  assert.equal(result.rows[2].vin, "SECOND-VIN");
+  for (const item of result.rows.slice(0, 2)) {
+    assert.equal(item.vehicleId, "BUSINESS-ID");
+    assert.equal(item.contremarque, "MARK");
+    assert.equal(vehicleIdentifierText(item, "title_"), "Business title");
+    assert.equal(item.vehicleKey, "vehicle-a");
+    assert.equal(item.vehicleFound, true);
+  }
+  for (const item of result.rows.slice(3)) {
+    assert.equal(item.vehicleFound, false);
+    for (const identifier of Object.keys(IDENTIFIER_LABELS) as Array<keyof typeof IDENTIFIER_LABELS>) {
+      assert.equal(vehicleIdentifierText(item, identifier), `${IDENTIFIER_LABELS[identifier]} not available`);
+    }
+  }
+  assert.equal(vehicleIdentifierText(result.rows[2], "vehicleId"), "Vehicle ID not available");
+});
+
+test("empty and unlinked pages do not query vehicles", async () => {
+  const conditions: unknown[] = [];
+  const vehicles = mockVehicles([], conditions, []);
+  assert.equal((await loadVehiclesForPage(vehicles, [], signal())).size, 0);
+  assert.equal((await loadVehiclesForPage(vehicles, [{ $primaryKey: "unlinked", pkLink: "" }], signal())).size, 0);
+  assert.deepEqual(conditions, []);
+});
+
+test("vehicle lookup rejects ambiguous titles and repeated cursors", async () => {
+  const records = [{ $primaryKey: "project", pkLink: "vehicle" }];
+  const duplicates = mockVehicles([{ data: [{ title: "vehicle" }, { title: "vehicle" }] }], [], []);
+  await assert.rejects(loadVehiclesForPage(duplicates, records, signal()), /Multiple vehicles/);
+  const repeating = mockVehicles([
+    { data: [], nextPageToken: "repeat" }, { data: [], nextPageToken: "repeat" },
+  ], [], []);
+  await assert.rejects(loadVehiclesForPage(repeating, records, signal()), /repeated page token/);
+});
+
+test("vehicle lookup failures and obsolete responses do not produce a misleading joined page", async () => {
+  const source = mockSource([{ $primaryKey: "project", pkLink: "vehicle" }], []);
+  const denied = { where() { return { async fetchPage() { throw new Error("Vehicle access denied"); } }; } } as unknown as VehicleSource;
+  await assert.rejects(loadPopulationPage(source, EMPTY_FILTERS, undefined, signal(), denied), /Vehicle access denied/);
+  const controller = new AbortController();
+  const obsolete = { where() { return { async fetchPage() {
+    controller.abort();
+    return { data: [{ title: "vehicle", vehicleId: "obsolete" }] };
+  } }; } } as unknown as VehicleSource;
+  await assert.rejects(loadPopulationPage(source, EMPTY_FILTERS, undefined, controller.signal, obsolete), { name: "AbortError" });
+});
+
+test("vehicle lookup properties match the documented mother entity", () => {
+  const schema = JSON.parse(readFileSync(new URL("../../docs/vehicle-management-main/schema.json", import.meta.url), "utf8"));
+  const available = new Set(schema.properties.map((property: { apiName: string }) => property.apiName));
+  for (const field of VEHICLE_FIELDS) assert.ok(available.has(field), `Unknown vehicle property ${field}`);
+});
+
+function searchableVehicles(records: VehicleRecord[], calls: QueryCall[]): VehicleSource {
+  return {
+    where(condition: PopulationCondition) {
+      return {
+        async fetchPage(options: MockOptions) {
+          calls.push({ kind: "page", options, condition });
+          const matching = records.filter(record => matches({ $primaryKey: "vehicle", ...record }, condition));
+          const offset = Number(options.$nextPageToken ?? 0);
+          const end = offset + options.$pageSize!;
+          return { data: matching.slice(offset, end), nextPageToken: end < matching.length ? String(end) : undefined };
+        },
+      };
+    },
+  } as unknown as VehicleSource;
+}
+
+test("business search covers all four mother fields, every vehicle page, and excludes the internal title", async () => {
+  const calls: QueryCall[] = [];
+  const records = Array.from({ length: 55 }, (_, index) => ({ title: `uuid-${index}`, title_: `TOKEN title ${index}` }));
+  const source = searchableVehicles([
+    ...records,
+    { title: "id-match", vehicleId: "TOKEN-ID" },
+    { title: "mark-match", contremarque: "TOKEN-MARK" },
+    { title: "vin-match", vin: "TOKEN-VIN" },
+    { title: "TOKEN-INTERNAL-UUID", title_: "Other business title" },
+  ], calls);
+  const keys = await searchVehicleKeys(source, " TOKEN ", signal());
+  assert.equal(keys.length, 58);
+  assert.ok(keys.includes("uuid-54"));
+  for (const key of ["id-match", "mark-match", "vin-match"]) assert.ok(keys.includes(key));
+  assert.ok(!keys.includes("TOKEN-INTERNAL-UUID"));
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].options.$select, ["title"]);
+  assert.equal(calls[1].options.$nextPageToken, "50");
+});
+
+test("business search filters the full bound association population and counts with project, status and unfinished filters", async () => {
+  const records = population();
+  const projects = mockSource(records, []);
+  const vehicles = searchableVehicles([
+    { title: records[53].pkLink, title_: "FIND title", vin: "OTHER-VIN" },
+    { title: records[59].pkLink, vehicleId: "FIND-ID" },
+    { title: records[4].pkLink, contremarque: "FIND-MARK" },
+  ], []);
+  const filters = { search: "FIND", projects: ["B"], statuses: ["Customer Usage"], unfinishedOnly: true };
+  const page = await loadPopulationPage(projects, filters, undefined, signal(), vehicles);
+  assert.deepEqual(page.rows.map(item => item.key), ["project-53", "project-59"]);
+  assert.equal(page.rows[0].title_, "FIND title");
+  assert.equal(page.rows[1].vehicleId, "FIND-ID");
+  assert.deepEqual(await loadPopulationCounts(projects, filters, signal(), vehicles), { associations: 2, vehicles: 2 });
+});
+
+test("association VIN search remains available without a mother match and internal UUID search is removed", async () => {
+  const projects = mockSource([
+    { $primaryKey: "vin", vin: "FIND-VIN", pkLink: "unavailable" },
+    { $primaryKey: "internal", vin: "OTHER", pkLink: "FIND-UUID" },
+  ], []);
+  const vehicles = searchableVehicles([], []);
+  const filters = { ...EMPTY_FILTERS, search: "FIND" };
+  const page = await loadPopulationPage(projects, filters, undefined, signal(), vehicles);
+  assert.deepEqual(page.rows.map(item => item.key), ["vin"]);
+  assert.deepEqual(await loadPopulationCounts(projects, filters, signal(), vehicles), { associations: 1, vehicles: 1 });
+  assert.equal(page.rows[0].vehicleFound, false);
+  assert.equal(vehicleIdentifierText(page.rows[0], "title_"), "Title not available");
+});
+
+test("business search handles whitespace, repeated cursors, cancellation and failed queries", async () => {
+  const calls: unknown[] = [];
+  assert.deepEqual(await searchVehicleKeys(mockVehicles([], calls, []), "  ", signal()), []);
+  assert.deepEqual(calls, []);
+  const repeated = mockVehicles([{ data: [], nextPageToken: "again" }, { data: [], nextPageToken: "again" }], [], []);
+  await assert.rejects(searchVehicleKeys(repeated, "term", signal()), /repeated page token/);
+  const controller = new AbortController();
+  const obsolete = { where() { return { async fetchPage() {
+    controller.abort(); return { data: [{ title: "stale" }] };
+  } }; } } as unknown as VehicleSource;
+  await assert.rejects(searchVehicleKeys(obsolete, "term", controller.signal), { name: "AbortError" });
+  const denied = { where() { return { async fetchPage() { throw new Error("Search denied"); } }; } } as unknown as VehicleSource;
+  const source = mockSource(population(), []);
+  const filters = { ...EMPTY_FILTERS, search: "term" };
+  await assert.rejects(loadPopulationPage(source, filters, undefined, signal(), denied), /Search denied/);
+  await assert.rejects(loadPopulationCounts(source, filters, signal(), denied), /Search denied/);
 });
