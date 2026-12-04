@@ -8,6 +8,9 @@ import {
   type VehicleRecord, type VehicleSource,
   CHARACTERISTIC_FIELDS, buildCharacteristicFilter, loadCharacteristicOptions,
   CHOICE_PAGE_SIZE, CHOICE_CONCURRENCY, CHOICE_CACHE_TTL_MS, createCharacteristicOptionsLoader,
+  buildSaveOperations, changedProjectFields, editCommentDraft, editStatusDraft, loadStatusChoices,
+  loadVehicleComment, projectValues, saveCommissioningChanges, validateProjectDraft,
+  type StatusSource,
   type CommissioningDates, type CommissioningRow, type ProjectRecord, type PopulationCondition, type PopulationSource,
 } from "../src/services/commissioning.ts";
 
@@ -173,6 +176,130 @@ function population(): ProjectRecord[] {
 }
 
 const signal = () => new AbortController().signal;
+
+test("status and date drafts combine, preserve independent edits, and disappear only after full reversion", () => {
+  const base = row("p");
+  let drafts = editDateDraft(new Map(), base, "comInTheory", "2026-12-10");
+  drafts = editStatusDraft(drafts, base, { status: "Functional Partial" });
+  assert.equal(projectValues(drafts.get("p")!).dates.comInTheory, "2026-12-10");
+  assert.equal(validateProjectDraft(drafts.get("p")!, today).operational, "Select 25%, 50%, 75%, or 100%.");
+  drafts = editStatusDraft(drafts, base, { operational: "100%" });
+  assert.deepEqual(validateProjectDraft(drafts.get("p")!, today), {});
+  drafts = editDateDraft(drafts, base, "comInTheory", null);
+  assert.deepEqual(changedProjectFields(drafts.get("p")!), ["status", "_Operationnal"]);
+  drafts = editStatusDraft(drafts, base, { status: base.status });
+  assert.equal(drafts.size, 0);
+  assert.deepEqual(base.dates, emptyDates);
+});
+
+test("switching away from Functional Partial explicitly clears percentage without filling dates", () => {
+  const base = { ...row("p"), status: "Functional Partial", operational: "75%" };
+  const drafts = editStatusDraft(new Map(), base, { status: "Blocking Point" });
+  const operations = buildSaveOperations(drafts, new Map());
+  assert.deepEqual(operations[0].parameters, { project: "p", changedFields: ["status", "_Operationnal"], status: "Blocking Point" });
+  assert.deepEqual(projectValues(drafts.get("p")!).dates, emptyDates);
+  assert.deepEqual(validateProjectDraft({ base, dates: base.dates }, today), {});
+});
+
+test("date-only editing preserves a legacy percentage, and project edits validate effective date ranges", () => {
+  const base = { ...row("p"), status: "Functional Partial", operational: "0%" };
+  const drafts = editDateDraft(new Map(), base, "comInTheory", "2026-12-05");
+  assert.deepEqual(validateProjectDraft(drafts.get("p")!, today), {});
+  assert.deepEqual(buildSaveOperations(drafts, new Map())[0].parameters,
+    { project: "p", changedFields: ["comInTheory"], comInTheory: "2026-12-05" });
+  const invalid = { ...row("invalid", { comInReal: "2026-12-02", comOutReal: "2026-12-01" }) };
+  const statusDrafts = editStatusDraft(new Map(), invalid, { status: "Blocking Point" });
+  assert.ok(validateProjectDraft(statusDrafts.get("invalid")!, today).comOutReal);
+});
+
+test("shared comments retain full text across projects and revert against their original baseline", () => {
+  const a = row("a"), b = row("b");
+  const fullText = "Existing comment\nSecond line\n" + "x".repeat(5000);
+  let drafts = editCommentDraft(new Map(), a, fullText, `${fullText}\nMore`);
+  drafts = editCommentDraft(drafts, b, "different live value", `${fullText}\nMore again`);
+  assert.equal(drafts.size, 1);
+  assert.equal(drafts.get(a.vehicleKey)!.base, fullText);
+  assert.equal(drafts.get(a.vehicleKey)!.row.key, "b");
+  drafts = editCommentDraft(drafts, a, "different live value", fullText);
+  assert.equal(drafts.size, 0);
+  let originallyEmpty = editCommentDraft(new Map(), a, null, "new");
+  originallyEmpty = editCommentDraft(originallyEmpty, b, "concurrent live value", "");
+  assert.equal(originallyEmpty.size, 0);
+});
+
+test("save plan includes hidden projects and one independent comment per vehicle, with masked clears", () => {
+  const a = row("a", { comOutTheory: "2026-12-20" }), b = row("b");
+  let projects = editDateDraft(new Map(), a, "comOutTheory", null);
+  projects = editStatusDraft(projects, b, { status: "Blocking Point" });
+  const comments = editCommentDraft(new Map(), b, "Existing full comment", "");
+  const operations = buildSaveOperations(projects, comments);
+  assert.equal(operations.length, 3);
+  assert.deepEqual(operations.map(op => op.parameters), [
+    { project: "a", changedFields: ["comOutTheory"] },
+    { project: "b", changedFields: ["status"], status: "Blocking Point" },
+    { project: "b", changedFields: ["historic"] },
+  ]);
+  assert.equal(operations.filter(op => op.kind === "comment").length, 1);
+  assert.ok(operations.every(op => !("currentUser" in op.parameters)));
+});
+
+test("comment-only updates do not carry invalid dates, a status or a percentage", () => {
+  const base = { ...row("p", { comInReal: "2099-01-01", comOutReal: "2020-01-01" }), status: "Functional Partial", operational: "0%" };
+  const comments = editCommentDraft(new Map(), base, "old", "new");
+  assert.deepEqual(buildSaveOperations(new Map(), comments)[0].parameters,
+    { project: "p", changedFields: ["historic"], historic: "new" });
+});
+
+test("save executor serializes shared-vehicle updates, reports partial failures and never retries", async () => {
+  const a = row("a"), b = row("b");
+  let projects = editStatusDraft(new Map(), a, { status: "Blocking Point" });
+  projects = editStatusDraft(projects, b, { status: "Customer Delivery" });
+  const operations = buildSaveOperations(projects, editCommentDraft(new Map(), a, "old", "new"));
+  const called: string[] = [], progress: number[] = [];
+  let inFlight = 0;
+  const result = await saveCommissioningChanges(operations, async parameters => {
+    assert.equal(inFlight++, 0);
+    called.push(`${parameters.project}:${parameters.changedFields[0]}`);
+    await Promise.resolve();
+    inFlight--;
+    if (parameters.project === "b") throw new Error("Permission denied");
+  }, count => progress.push(count));
+  assert.deepEqual(called, ["a:status", "b:status", "a:historic"]);
+  assert.deepEqual(progress, [1, 2, 3]);
+  assert.equal(result.succeeded.length, 2);
+  assert.equal(result.failed[0].operation.row.key, "b");
+  assert.equal(result.failed[0].message, "Permission denied");
+  assert.equal(projects.size, 2); // Executor leaves UI draft reconciliation to confirmed outcomes.
+});
+
+test("status catalogue pages preserve exact spelling and returned order while deduplicating", async () => {
+  const requests: unknown[] = [];
+  const source = { async fetchPage(options: { $nextPageToken?: string }) {
+    requests.push(options);
+    return options.$nextPageToken ? { data: [{ newStatus: "Flying Test" }, { newStatus: "Functional Partial" }] }
+      : { data: [{ newStatus: "Functional Partial" }, { newStatus: null }, { newStatus: "" }], nextPageToken: "next" };
+  } } as unknown as StatusSource;
+  assert.deepEqual(await loadStatusChoices(source, signal()), ["Functional Partial", "Flying Test"]);
+  assert.equal(requests.length, 2);
+  const repeated = { async fetchPage() { return { data: [], nextPageToken: "again" }; } } as unknown as StatusSource;
+  await assert.rejects(loadStatusChoices(repeated, signal()), /repeated page token/);
+});
+
+test("comment loading reads only the exact linked vehicle and preserves full multiline content", async () => {
+  let condition: unknown, options: unknown;
+  const text = "First line\nSecond line " + "x".repeat(5000);
+  const source = { where(value: unknown) {
+    condition = value;
+    return { async fetchPage(value: unknown) { options = value; return { data: [{ title: "v", historic: text }] }; } };
+  } } as unknown as VehicleSource;
+  assert.equal(await loadVehicleComment(source, "v", signal()), text);
+  assert.deepEqual(condition, { title: { $eq: "v" } });
+  assert.deepEqual(options, { $select: ["title", "historic"], $pageSize: 2 });
+  const ambiguous = { where() { return { async fetchPage() { return { data: [{}, {}] }; } }; } } as unknown as VehicleSource;
+  await assert.rejects(loadVehicleComment(ambiguous, "v", signal()), /exactly one/);
+  const controller = new AbortController(); controller.abort();
+  await assert.rejects(loadVehicleComment(source, "v", controller.signal), { name: "AbortError" });
+});
 
 test("first-page loading makes one bounded request and later pages require explicit requests", async () => {
   const calls: QueryCall[] = [];

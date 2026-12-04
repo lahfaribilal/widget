@@ -1,5 +1,5 @@
 import type { ObjectSet } from "@osdk/client";
-import type { VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
+import type { HiddenVehicleManagementDropdownMapping, VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
 
 export const PAGE_SIZE = 50;
 export const CHOICE_PAGE_SIZE = 200;
@@ -8,6 +8,7 @@ export const CHOICE_CACHE_TTL_MS = 5 * 60_000;
 const FACET_LIMIT = 10_000;
 export type PopulationSource = ObjectSet<VehicleManagementByProjectTable1>;
 export type VehicleSource = ObjectSet<VmVehicleManagementMain>;
+export type StatusSource = ObjectSet<HiddenVehicleManagementDropdownMapping>;
 export const VEHICLE_FIELDS = ["title", "title_", "vin", "vehicleId", "contremarque"] as const;
 export const CHARACTERISTIC_LABELS = {
   energy: "Energy", silh: "Model / silhouette", step: "Build step", powertrain: "Powertrain",
@@ -113,6 +114,40 @@ export type DateErrors = Partial<Record<DateField, string>>;
 export interface DateDraft {
   base: CommissioningRow;
   dates: CommissioningDates;
+  status?: string;
+  operational?: string | null;
+}
+
+export interface CommentDraft {
+  row: CommissioningRow;
+  base: string | null;
+  value: string | null;
+}
+
+export const OPERATIONAL_VALUES = ["25%", "50%", "75%", "100%"] as const;
+export const isFunctionalPartial = (status: string): boolean => status.toLowerCase() === "functional partial";
+
+export interface CommissioningUpdate {
+  project: string;
+  changedFields: string[];
+  status?: string;
+  operational?: string;
+  comInTheory?: string;
+  comOutTheory?: string;
+  comInReal?: string;
+  comOutReal?: string;
+  historic?: string;
+}
+
+export interface SaveOperation {
+  kind: "project" | "comment";
+  row: CommissioningRow;
+  parameters: CommissioningUpdate;
+}
+
+export interface SaveFailure {
+  operation: SaveOperation;
+  message: string;
 }
 
 export interface PopulationFilters {
@@ -595,9 +630,132 @@ export function editDateDraft(
   const existing = drafts.get(row.key);
   const base = existing?.base ?? row;
   const dates = { ...(existing?.dates ?? base.dates), [field]: value || null };
-  if (changedDates(base.dates, dates).length) next.set(row.key, { base, dates });
+  const draft = { ...existing, base, dates };
+  if (changedProjectFields(draft).length) next.set(row.key, draft);
   else next.delete(row.key);
   return next;
+}
+
+export function projectValues(draft: DateDraft): CommissioningRow {
+  return { ...draft.base, dates: draft.dates, status: draft.status ?? draft.base.status,
+    operational: draft.operational === undefined ? draft.base.operational : draft.operational };
+}
+
+export function changedProjectFields(draft: DateDraft): string[] {
+  const current = projectValues(draft);
+  return [...changedDates(draft.base.dates, current.dates),
+    ...(current.status !== draft.base.status ? ["status"] : []),
+    ...(current.operational !== draft.base.operational ? ["_Operationnal"] : [])];
+}
+
+export function editStatusDraft(
+  drafts: ReadonlyMap<string, DateDraft>, row: CommissioningRow, changes: { status?: string; operational?: string | null },
+): Map<string, DateDraft> {
+  const next = new Map(drafts);
+  const existing = drafts.get(row.key) ?? { base: row, dates: row.dates };
+  const current = projectValues(existing);
+  const status = changes.status ?? current.status;
+  const operational = !isFunctionalPartial(status) ? null
+    : changes.operational !== undefined ? changes.operational : current.operational;
+  const draft = { ...existing, status, operational };
+  if (changedProjectFields(draft).length) next.set(row.key, draft);
+  else next.delete(row.key);
+  return next;
+}
+
+export function editCommentDraft(
+  drafts: ReadonlyMap<string, CommentDraft>, row: CommissioningRow, base: string | null, value: string,
+): Map<string, CommentDraft> {
+  const next = new Map(drafts);
+  const existing = drafts.get(row.vehicleKey);
+  const original = existing ? existing.base : base;
+  const normalized = value === "" ? null : value;
+  if (normalized === original) next.delete(row.vehicleKey);
+  else next.set(row.vehicleKey, { row, base: original, value: normalized });
+  return next;
+}
+
+/** Comment-only edits stay independent of legacy project dates and percentages. */
+export function validateProjectDraft(draft: DateDraft, today: string): DateErrors & { status?: string; operational?: string } {
+  const current = projectValues(draft);
+  const changed = changedProjectFields(draft);
+  const errors: DateErrors & { status?: string; operational?: string } = changed.length ? validateDates(current.dates, today) : {};
+  if (changed.includes("status") && !current.status.trim()) errors.status = "Select a project status.";
+  if ((changed.includes("status") || changed.includes("_Operationnal")) && isFunctionalPartial(current.status)
+    && !OPERATIONAL_VALUES.some(value => value === current.operational)) {
+    errors.operational = "Select 25%, 50%, 75%, or 100%.";
+  }
+  return errors;
+}
+
+export async function loadStatusChoices(source: StatusSource, signal: AbortSignal): Promise<string[]> {
+  const values = new Set<string>();
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    signal.throwIfAborted();
+    const page = await source.fetchPage({ $select: ["newStatus"], $pageSize: CHOICE_PAGE_SIZE,
+      $nextPageToken: cursor, $snapshot: true });
+    signal.throwIfAborted();
+    for (const record of page.data) if (record.newStatus?.trim()) values.add(record.newStatus);
+    cursor = page.nextPageToken;
+    if (cursor && seen.has(cursor)) throw new Error("Status choices returned a repeated page token.");
+    if (cursor) seen.add(cursor);
+  } while (cursor);
+  // Keep the mapping's returned order and exact strings; no invented catalogue or sort metadata.
+  return [...values];
+}
+
+export async function loadVehicleComment(source: VehicleSource, vehicleKey: string, signal: AbortSignal): Promise<string | null> {
+  if (!vehicleKey) throw new Error("The association has no linked vehicle.");
+  signal.throwIfAborted();
+  const page = await source.where({ title: { $eq: vehicleKey } }).fetchPage({ $select: ["title", "historic"], $pageSize: 2 });
+  signal.throwIfAborted();
+  if (page.data.length !== 1 || page.nextPageToken) throw new Error("Expected exactly one linked vehicle for this comment.");
+  return page.data[0].historic ?? null;
+}
+
+export function buildSaveOperations(
+  projects: ReadonlyMap<string, DateDraft>, comments: ReadonlyMap<string, CommentDraft>,
+): SaveOperation[] {
+  const operations: SaveOperation[] = [];
+  for (const draft of projects.values()) {
+    const changedFields = changedProjectFields(draft);
+    if (!changedFields.length) continue;
+    const row = projectValues(draft);
+    const parameters: CommissioningUpdate = { project: row.key, changedFields };
+    for (const field of DATE_FIELDS) if (changedFields.includes(field) && row.dates[field] !== null) parameters[field] = row.dates[field]!;
+    if (changedFields.includes("status")) parameters.status = row.status;
+    if (changedFields.includes("_Operationnal") && row.operational !== null) parameters.operational = row.operational;
+    operations.push({ kind: "project", row, parameters });
+  }
+  for (const [vehicleKey, draft] of comments) {
+    if (draft.base === draft.value) continue;
+    if (!vehicleKey || draft.row.vehicleKey !== vehicleKey) throw new Error("A comment draft has no valid vehicle reference.");
+    const parameters: CommissioningUpdate = { project: draft.row.key, changedFields: ["historic"] };
+    if (draft.value !== null) parameters.historic = draft.value;
+    operations.push({ kind: "comment", row: draft.row, parameters });
+  }
+  return operations;
+}
+
+/** Serial execution also avoids concurrent edits to the same vehicle's status array. No automatic retries. */
+export async function saveCommissioningChanges(
+  operations: readonly SaveOperation[], apply: (parameters: CommissioningUpdate) => Promise<unknown>,
+  onProgress?: (completed: number) => void,
+): Promise<{ succeeded: SaveOperation[]; failed: SaveFailure[] }> {
+  const succeeded: SaveOperation[] = [];
+  const failed: SaveFailure[] = [];
+  for (const operation of operations) {
+    try {
+      await apply(operation.parameters);
+      succeeded.push(operation);
+    } catch (error) {
+      failed.push({ operation, message: error instanceof Error ? error.message : "The update could not be confirmed. Check Foundry before retrying." });
+    }
+    onProgress?.(succeeded.length + failed.length);
+  }
+  return { succeeded, failed };
 }
 
 

@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import { VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
+import { HiddenVehicleManagementDropdownMapping, updateVehicleCommissioning, VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
 import { FoundryWidget, useFoundryWidgetContext } from "@osdk/widget.client-react";
 import MainConfig from "./main.config.js";
 import { client } from "./client.js";
@@ -9,7 +9,10 @@ import {
   dayNumber, editDateDraft, formatDate, loadPopulationPage, loadPopulationOptions,
   loadPopulationCounts, localToday, populationFilterKey, IDENTIFIER_LABELS, vehicleIdentifierText,
   CHARACTERISTIC_FIELDS, CHARACTERISTIC_LABELS, createCharacteristicOptionsLoader, type CharacteristicOptions,
-  validateDates, type CommissioningDates, type CommissioningRow, type DateDraft,
+  buildSaveOperations, changedProjectFields, editCommentDraft, editStatusDraft, isFunctionalPartial,
+  loadStatusChoices, loadVehicleComment, OPERATIONAL_VALUES, projectValues, saveCommissioningChanges,
+  validateProjectDraft, type CommentDraft, type SaveFailure, type StatusSource,
+  type CommissioningDates, type CommissioningRow, type DateDraft,
   type DateField, type FilterOption, type PopulationFilters, type PopulationSource,
   type PopulationCounts, type PopulationOptions, type VehicleSource, type VehicleIdentifier,
 } from "./services/commissioning.js";
@@ -18,6 +21,7 @@ import "./widget.css";
 interface WidgetProps {
   source?: PopulationSource;
   vehicleSource?: VehicleSource;
+  statusSource?: StatusSource;
   todayReference?: string;
   hostError?: string;
   onOpenVehicle?: (row: CommissioningRow) => void;
@@ -198,8 +202,21 @@ interface PageState {
   error: string;
 }
 
-export function CommissioningWidget({ source, vehicleSource, todayReference, hostError, onOpenVehicle }: WidgetProps) {
+export function CommissioningWidget({ source, vehicleSource, statusSource, todayReference, hostError, onOpenVehicle }: WidgetProps) {
   const [drafts, setDrafts] = useState(new Map<string, DateDraft>());
+  const [commentDrafts, setCommentDrafts] = useState(new Map<string, CommentDraft>());
+  const [editorRow, setEditorRow] = useState<CommissioningRow>();
+  const editorOpen = Boolean(editorRow);
+  const editorVehicleKey = editorRow?.vehicleKey;
+  const editorClose = useRef<HTMLButtonElement>(null);
+  const [statusChoices, setStatusChoices] = useState<{ values: string[]; loading: boolean; error: string }>({ values: [], loading: true, error: "" });
+  const [statusRetry, setStatusRetry] = useState(0);
+  const [commentState, setCommentState] = useState<{ key?: string; value: string | null; loading: boolean; error: string }>({ value: null, loading: true, error: "" });
+  const [commentRetry, setCommentRetry] = useState(0);
+  const [saving, setSaving] = useState(false);
+  const savingLock = useRef(false);
+  const [saveProgress, setSaveProgress] = useState({ completed: 0, total: 0 });
+  const [saveFeedback, setSaveFeedback] = useState<{ message: string; failed: SaveFailure[] }>();
   const [filters, setFilters] = useState({ ...EMPTY_FILTERS });
   const [request, setRequest] = useState<PageRequest>(() => ({ source, filters, cursors: [undefined], index: 0 }));
   const [pageState, setPageState] = useState<PageState>({ phase: "waiting", rows: [], error: "" });
@@ -231,6 +248,40 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
   const root = useRef<HTMLDivElement>(null);
   const today = todayReference?.trim() || browserToday;
   const validToday = dayNumber(today) !== null;
+
+  useEffect(() => { if (editorRow) editorClose.current?.focus(); }, [editorRow]);
+
+  useEffect(() => {
+    if (!editorOpen) return;
+    const controller = new AbortController();
+    setStatusChoices({ values: [], loading: true, error: "" });
+    if (!statusSource) {
+      setStatusChoices({ values: [], loading: false, error: "Status catalogue is not connected." });
+      return () => controller.abort();
+    }
+    loadStatusChoices(statusSource, controller.signal).then(values => {
+      if (!controller.signal.aborted) setStatusChoices({ values, loading: false, error: values.length ? "" : "No status choices are available." });
+    }).catch(error => {
+      if (!controller.signal.aborted) setStatusChoices({ values: [], loading: false, error: error instanceof Error ? error.message : "Status choices could not be loaded." });
+    });
+    return () => controller.abort();
+  }, [editorOpen, statusSource, statusRetry]);
+
+  useEffect(() => {
+    if (editorVehicleKey === undefined) return;
+    const controller = new AbortController();
+    setCommentState({ key: editorVehicleKey, value: null, loading: true, error: "" });
+    if (!vehicleSource) {
+      setCommentState({ key: editorVehicleKey, value: null, loading: false, error: "Vehicle comments are not connected." });
+      return () => controller.abort();
+    }
+    loadVehicleComment(vehicleSource, editorVehicleKey, controller.signal).then(value => {
+      if (!controller.signal.aborted) setCommentState({ key: editorVehicleKey, value, loading: false, error: "" });
+    }).catch(error => {
+      if (!controller.signal.aborted) setCommentState({ key: editorVehicleKey, value: null, loading: false, error: error instanceof Error ? error.message : "Comment could not be loaded." });
+    });
+    return () => controller.abort();
+  }, [editorVehicleKey, vehicleSource, commentRetry]);
 
   useEffect(() => {
     const interval = window.setInterval(() => setBrowserToday(localToday()), 60_000);
@@ -349,17 +400,23 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
 
   const currentPage = pageState.request === request;
   const filtersPending = request.source !== source || populationFilterKey(request.filters) !== populationFilterKey(filters);
-  const reviewPage = Math.min(draftPage, Math.max(0, Math.ceil(drafts.size / PAGE_SIZE) - 1));
+  const draftRows = useMemo(() => {
+    const rows = new Map([...drafts].map(([key, draft]) => [key, draft.base]));
+    for (const draft of commentDrafts.values()) if (!rows.has(draft.row.key)) rows.set(draft.row.key, draft.row);
+    return [...rows.values()];
+  }, [drafts, commentDrafts]);
+  const reviewPage = Math.min(draftPage, Math.max(0, Math.ceil(draftRows.length / PAGE_SIZE) - 1));
   const visible = useMemo(() => {
     if (!reviewingDrafts) return currentPage ? pageState.rows : [];
-    const edited = [...drafts.values()].map(draft => draft.base);
+    const edited = [...draftRows];
     edited.sort((a, b) => (a.vin || a.vehicleId || a.contremarque || a.title_).localeCompare(b.vin || b.vehicleId || b.contremarque || b.title_) || a.project.localeCompare(b.project) || a.key.localeCompare(b.key));
     return edited.slice(reviewPage * PAGE_SIZE, (reviewPage + 1) * PAGE_SIZE);
-  }, [currentPage, pageState.rows, drafts, reviewingDrafts, reviewPage]);
+  }, [currentPage, pageState.rows, draftRows, reviewingDrafts, reviewPage]);
   const visibleKeys = new Set(visible.map(row => row.key));
-  const hiddenDrafts = [...drafts.keys()].filter(key => !visibleKeys.has(key)).length;
+  const hiddenDrafts = draftRows.filter(row => !visibleKeys.has(row.key)).length;
   const dateCount = [...drafts.values()].reduce((count, draft) => count + changedDates(draft.base.dates, draft.dates).length, 0);
-  const invalidDrafts = validToday ? [...drafts.values()].filter(draft => Object.keys(validateDates(draft.dates, today)).length).length : drafts.size;
+  const statusCount = [...drafts.values()].filter(draft => changedProjectFields(draft).some(field => field === "status" || field === "_Operationnal")).length;
+  const invalidDrafts = validToday ? [...drafts.values()].filter(draft => Object.keys(validateProjectDraft(draft, today)).length).length : drafts.size;
   const loading = filtersPending || !currentPage || pageState.phase === "loading" || pageState.phase === "waiting";
   const failure = hostError || (currentPage && !filtersPending ? pageState.error : "");
   const currentOptions = optionsState.source === source && optionsState.projectsKey === projectsKey;
@@ -379,7 +436,7 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
   const pageIndex = reviewingDrafts ? reviewPage : request.index;
   const canPrevious = pageIndex > 0 && (reviewingDrafts || !loading);
   const canNext = reviewingDrafts
-    ? (reviewPage + 1) * PAGE_SIZE < drafts.size
+    ? (reviewPage + 1) * PAGE_SIZE < draftRows.length
     : !loading && !failure && Boolean(pageState.nextPageToken);
 
   function reloadResults() {
@@ -405,13 +462,69 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
     setReviewingDrafts(true);
   }
 
-  function resetRow(key: string) {
-    setDrafts(previous => { const next = new Map(previous); next.delete(key); return next; });
+  function resetRow(row: CommissioningRow) {
+    setDrafts(previous => { const next = new Map(previous); next.delete(row.key); return next; });
+    setCommentDrafts(previous => { const next = new Map(previous); next.delete(row.vehicleKey); return next; });
+    setSaveFeedback(undefined);
   }
 
   function resetAll() {
     setDrafts(new Map());
+    setCommentDrafts(new Map());
+    setSaveFeedback(undefined);
     setReviewingDrafts(false);
+  }
+
+  function closeEditor() {
+    const key = editorRow?.key;
+    setEditorRow(undefined);
+    window.requestAnimationFrame(() => document.getElementById(`status-${encodeURIComponent(key ?? "")}`)?.focus());
+  }
+
+  async function saveChanges() {
+    if (savingLock.current || invalidDrafts || !validToday) return;
+    const operations = buildSaveOperations(drafts, commentDrafts);
+    if (!operations.length) return;
+    savingLock.current = true;
+    setSaving(true);
+    setSaveFeedback(undefined);
+    setSaveProgress({ completed: 0, total: operations.length });
+    try {
+      const result = await saveCommissioningChanges(operations,
+        parameters => client(updateVehicleCommissioning).applyAction(parameters, { $returnEdits: true }),
+        completed => setSaveProgress({ completed, total: operations.length }));
+      const savedProjects = new Map(result.succeeded.filter(item => item.kind === "project").map(item => [item.row.key, item.row]));
+      const savedComments = new Map(result.succeeded.filter(item => item.kind === "comment").map(item => [item.row.vehicleKey, item.parameters.historic ?? null]));
+      setDrafts(previous => {
+        const next = new Map(previous);
+        for (const key of savedProjects.keys()) next.delete(key);
+        return next;
+      });
+      setCommentDrafts(previous => {
+        const next = new Map(previous);
+        for (const key of savedComments.keys()) next.delete(key);
+        for (const [key, draft] of next) {
+          const row = savedProjects.get(draft.row.key);
+          if (row) next.set(key, { ...draft, row });
+        }
+        return next;
+      });
+      setCommentState(previous => previous.key && savedComments.has(previous.key)
+        ? { key: previous.key, value: savedComments.get(previous.key)!, loading: false, error: "" } : previous);
+      setSaveFeedback({ message: result.failed.length
+        ? `${result.succeeded.length} of ${operations.length} updates saved. ${result.failed.length} could not be confirmed; their drafts are retained. Review errors and current Foundry values before retrying.`
+        : `${operations.length} ${operations.length === 1 ? "update" : "updates"} saved.`, failed: result.failed });
+      if (result.succeeded.length) {
+        // Fresh snapshot and totals after writes; never reuse pre-save pagination tokens.
+        reloadResults();
+        setOptionsRetry(value => value + 1);
+        setCountsRetry(value => value + 1);
+      }
+      if (!result.failed.length) setReviewingDrafts(false);
+    } finally {
+      savingLock.current = false;
+      setSaving(false);
+    }
   }
 
   function closeCharacteristics() {
@@ -427,6 +540,8 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
   return (
     <div className="commissioning-widget" ref={root}>
       <main>
+        <fieldset className="widget-controls" disabled={saving} aria-busy={saving}>
+        <legend className="sr-only">Commissioning table and editing controls</legend>
         <div className="page-heading">
           <div><p className="eyebrow">Vehicle / project follow-up</p><h1>Commissioning</h1></div>
           <div className="assessment-date"><span className="calendar-mark" aria-hidden="true" /><span>Assessed on <strong>{validToday ? formatDate(today) : today}</strong></span></div>
@@ -510,12 +625,12 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
           <div className="population-scope">
             <label className="unfinished-toggle"><input type="checkbox" checked={filters.unfinishedOnly}
               onChange={event => { setFilters(previous => ({ ...previous, unfinishedOnly: event.target.checked })); setReviewingDrafts(false); }} />Only unfinished commissioning</label>
-            <span className="population-count" role="status">{reviewingDrafts ? `${drafts.size} modified follow-ups`
+            <span className="population-count" role="status">{reviewingDrafts ? `${draftRows.length} modified follow-ups`
               : totals ? `${totals.vehicles.toLocaleString()} vehicles · ${totals.associations.toLocaleString()} project follow-ups`
               : countsError ? "Population totals unavailable" : "Counting population…"}</span>
           </div>
           <div className="table-tools">
-            <span className="edit-hint">Select a date to edit</span>
+            <span className="edit-hint">Select a status or date to edit</span>
             <details className="assessment-rules"><summary>Assessment rules <span aria-hidden="true">ⓘ</span></summary>
               <div className="rules-popover">
                 <strong>Theory / Real assessment</strong>
@@ -533,6 +648,13 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
         {countsError && !reviewingDrafts && <div className="query-feedback" role="status">{countsError}<button type="button" className="text-button" onClick={() => setCountsRetry(value => value + 1)}>Retry totals</button></div>}
 
         {reviewingDrafts && <div className="review-banner" role="status">Reviewing modified follow-ups, including those outside the current population.<button type="button" className="text-button" onClick={() => setReviewingDrafts(false)}>Return to population</button></div>}
+
+        {saveFeedback && <div className={`save-feedback${saveFeedback.failed.length ? " save-failed" : ""}`} role="status">
+          <strong>{saveFeedback.message}</strong>
+          {saveFeedback.failed.length > 0 && <ul>{saveFeedback.failed.map(({ operation, message }) => <li key={`${operation.kind}-${operation.row.key}`}>
+            <b>{vehicleIdentifierText(operation.row, identifier)} · {operation.kind === "comment" ? "Shared comment" : operation.row.project || "Unspecified project"}</b>: {message}
+          </li>)}</ul>}
+        </div>}
 
         <div className="table-region" role="region" aria-label="Commissioning population">
           <table className="commissioning-table" aria-label="Commissioning dates and assessment by vehicle and project">
@@ -556,9 +678,17 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
                 : visible.map(row => {
                   const draft = drafts.get(row.key);
                   const dates = draft?.dates ?? row.dates;
+                  const values = draft ? projectValues(draft) : row;
+                  const validation = validateProjectDraft(draft ?? { base: row, dates }, today);
+                  const sharedComment = commentDrafts.get(row.vehicleKey);
+                  const commentReady = Boolean(sharedComment) || (commentState.key === row.vehicleKey && !commentState.loading && !commentState.error);
+                  const commentValue = sharedComment ? sharedComment.value : commentState.key === row.vehicleKey ? commentState.value : null;
+                  const statusEdited = Boolean(draft && changedProjectFields(draft).some(field => field === "status" || field === "_Operationnal"));
+                  const editorId = `editor-${encodeURIComponent(row.key)}`;
+                  const isEditing = editorRow?.key === row.key;
                   const assessment = assessCommissioning(dates, today);
                   const warnings = assessment.warnings.filter(warning => !assessment.detail.includes(warning));
-                  const dirty = Boolean(draft);
+                  const dirty = Boolean(draft || sharedComment);
                   const isExpanded = expanded.has(row.key);
                   const timelineId = `timeline-${encodeURIComponent(row.key)}`;
                   const displayIdentifier = vehicleIdentifierText(row, identifier);
@@ -578,8 +708,16 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
                           {!row.vehicleFound && <span className="vehicle-secondary">{row.vehicleKey ? "Linked vehicle unavailable" : "Vehicle reference missing"}</span>}
                           <div className="project-context"><span className="project-label">{row.project || "Unspecified project"}</span>{dirty && <span className="edited-label">Edited</span>}</div>
                         </td>
-                        <td rowSpan={2} className="project-status"><span className={`status-pill ${statusAppearance(row.status)}`}>{row.status || "No status"}</span>
-                          {row.operational !== null && <span className="operational-value">% Operational · {row.operational}</span>}
+                        <td rowSpan={2} className="project-status">
+                          <button type="button" id={`status-${encodeURIComponent(row.key)}`} className={`status-pill status-trigger ${statusAppearance(values.status)}${statusEdited ? " is-edited" : ""}`}
+                            aria-label={`Edit status and comment for ${context}`} aria-expanded={isEditing} aria-controls={editorId}
+                            onClick={() => isEditing ? closeEditor() : setEditorRow(row)}>
+                            <span>{values.status || "No status"}</span><span className="chevron" aria-hidden="true" />
+                          </button>
+                          {values.operational !== null && <span className="operational-value">% Operational · {values.operational}</span>}
+                          <button type="button" className={`text-button comment-link${sharedComment ? " is-edited" : ""}`}
+                            aria-expanded={isEditing} aria-controls={editorId} onClick={() => setEditorRow(row)}>Comment{sharedComment ? " · edited" : ""}<span>Shared across projects</span></button>
+                          {validation.operational && <span className="field-error">{validation.operational}</span>}
                         </td>
                         <td rowSpan={2} className="assessment-cell"><span className="progress-phase">{assessment.phase}</span>
                           <div className="assessment-result"><span className={`result-pill ${assessment.tone}`}>{assessment.label}</span>{assessment.endDelay !== null && assessment.endDelay > 0 && <span className="delay-value">+{assessment.endDelay} d</span>}</div>
@@ -593,12 +731,48 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
                           aria-label={`${isExpanded ? "Hide" : "Show"} timeline for ${context}`} onClick={() => setExpanded(previous => {
                             const next = new Set(previous); if (next.has(row.key)) next.delete(row.key); else next.add(row.key); return next;
                           })}><span className="chevron" aria-hidden="true" />Timeline</button>
-                          {dirty && <button type="button" className="text-button row-reset" aria-label={`Reset dates for ${context}`} onClick={() => resetRow(row.key)}>Reset</button>}
+                          {dirty && <button type="button" className="text-button row-reset" aria-label={`Reset changes for ${context}${sharedComment ? ", including the shared vehicle comment" : ""}`}
+                            title={sharedComment ? "Reset this project's changes and the shared comment across all its projects" : "Reset this project's changes"} onClick={() => resetRow(row)}>Reset</button>}
                         </td>
                       </tr>
                       <tr className="real-row"><td><span className="basis-label real">Real</span></td>{dateCell("comInReal")}{dateCell("comOutReal")}
                         <td className={`duration-value${assessment.tone === "orange" ? " exceeded" : ""}`}>{durationText(assessment.realDuration)}{assessment.phase === "Ongoing" && assessment.realDuration !== null && <span>to date</span>}</td>
                       </tr>
+                      <tr className="status-editor-row" id={editorId} hidden={!isEditing}><td colSpan={8}>{isEditing && <section className="status-editor" aria-label={`Status and shared comment for ${context}`}>
+                        <header><div><strong>Status &amp; comment</strong><span>{displayIdentifier} · {row.project || "Unspecified project"}</span></div>
+                          <button type="button" className="outline-button" ref={editorClose} onClick={closeEditor}>Done</button></header>
+                        <div className="status-editor-fields">
+                          <div><label htmlFor={`${editorId}-status`}>Current project status</label>
+                            <select id={`${editorId}-status`} value={values.status} disabled={statusChoices.loading || !statusChoices.values.length}
+                              aria-invalid={Boolean(validation.status)} aria-describedby={`${editorId}-status-note`}
+                              onChange={event => setDrafts(previous => editStatusDraft(previous, row, { status: event.target.value }))}>
+                              {!statusChoices.values.includes(values.status) && <option value={values.status} disabled>{values.status || "Select status"}</option>}
+                              {statusChoices.values.map(status => <option key={status} value={status}>{status}</option>)}
+                            </select>
+                            <small id={`${editorId}-status-note`}>{validation.status || (statusChoices.loading ? "Loading status choices…" : "Applies to this vehicle-project only.")}</small>
+                            {statusChoices.error && <div className="editor-error" role="status">{statusChoices.error}<button type="button" className="text-button" onClick={() => setStatusRetry(value => value + 1)}>Retry choices</button></div>}
+                          </div>
+                          <div><label htmlFor={`${editorId}-operational`}>% Operational</label>
+                            <select id={`${editorId}-operational`} value={isFunctionalPartial(values.status) ? values.operational ?? "" : ""}
+                              disabled={!isFunctionalPartial(values.status)} aria-invalid={Boolean(validation.operational)} aria-describedby={`${editorId}-operational-note`}
+                              onChange={event => setDrafts(previous => editStatusDraft(previous, row, { operational: event.target.value || null }))}>
+                              <option value="">{isFunctionalPartial(values.status) ? "Select %" : "Not applicable"}</option>
+                              {isFunctionalPartial(values.status) && values.operational && !OPERATIONAL_VALUES.some(value => value === values.operational)
+                                && <option value={values.operational} disabled>{values.operational}</option>}
+                              {OPERATIONAL_VALUES.map(value => <option key={value} value={value}>{value}</option>)}
+                            </select>
+                            <small id={`${editorId}-operational-note`} className={validation.operational ? "field-error" : undefined}>{validation.operational || (isFunctionalPartial(values.status) ? "Required for Functional Partial." : "Cleared when another status is saved.")}</small>
+                          </div>
+                          <div className="shared-comment-field"><label htmlFor={`${editorId}-comment`}>Vehicle comment <span>Shared across all projects</span></label>
+                            <textarea id={`${editorId}-comment`} rows={4} value={commentReady ? commentValue ?? "" : ""} disabled={!commentReady}
+                              placeholder={commentReady ? "Add or complete the vehicle comment…" : "Loading existing comment…"} aria-describedby={`${editorId}-comment-note`}
+                              onChange={event => setCommentDrafts(previous => editCommentDraft(previous, row, commentState.value, event.target.value))} />
+                            <small id={`${editorId}-comment-note`}>{sharedComment ? "Unsaved comment · visible from every project of this vehicle." : "Existing text is preserved unless you edit it. Saved once per vehicle."}</small>
+                            {commentState.key === row.vehicleKey && commentState.error && <div className="editor-error" role="status">{commentState.error}<button type="button" className="text-button" onClick={() => setCommentRetry(value => value + 1)}>Retry comment</button></div>}
+                          </div>
+                        </div>
+                        <footer><span>Changes stay in draft until you select Save changes.</span><span>Status and commissioning dates are independent.</span></footer>
+                      </section>}</td></tr>
                       <tr className="detail-row" id={timelineId} hidden={!isExpanded}><td colSpan={8}>{isExpanded && <Timeline row={row} dates={dates} today={today} />}</td></tr>
                     </Fragment>
                   );
@@ -612,14 +786,15 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
         </nav>
         <div className="table-footnote"><span>Durations use calendar days, end − start.</span><span>Ongoing commissioning uses today. Real end stays empty.</span></div>
 
-        {drafts.size > 0 && <section className="draft-footer" aria-label="Unsaved date changes">
-          <div className="draft-summary"><strong role="status">{drafts.size} modified {drafts.size === 1 ? "follow-up" : "follow-ups"} · {dateCount} changed {dateCount === 1 ? "date" : "dates"}</strong>
-            <span>Drafts are local to this widget session. Saving is not connected yet.</span>
+        {draftRows.length > 0 && <section className="draft-footer" aria-label="Unsaved commissioning changes">
+          <div className="draft-summary"><strong role="status">{saving ? `Saving ${saveProgress.completed} of ${saveProgress.total} updates…` : `${draftRows.length} modified ${draftRows.length === 1 ? "record" : "records"}`}</strong>
+            <span>{dateCount} dates · {statusCount} statuses / percentages · {commentDrafts.size} shared comments</span>
             {hiddenDrafts > 0 && !reviewingDrafts && <button type="button" className="text-button" onClick={reviewDrafts}>{hiddenDrafts} modified {hiddenDrafts === 1 ? "follow-up hidden" : "follow-ups hidden"} · Review drafts</button>}
-            {invalidDrafts > 0 && <span className="draft-validation" role="alert">Correct highlighted dates in {invalidDrafts} modified {invalidDrafts === 1 ? "follow-up" : "follow-ups"}.</span>}
+            {invalidDrafts > 0 && <span className="draft-validation" role="alert">Correct dates or required percentages in {invalidDrafts} modified {invalidDrafts === 1 ? "record" : "records"}.</span>}
           </div>
-          <div className="draft-actions"><button type="button" className="outline-button" onClick={resetAll}>Reset changes</button><button type="button" className="primary-button" disabled title="Saving requires the existing project update Action to be connected.">Save changes</button></div>
+          <div className="draft-actions"><button type="button" className="outline-button" onClick={resetAll}>Reset changes</button><button type="button" className="primary-button" disabled={saving || invalidDrafts > 0 || !validToday} onClick={() => void saveChanges()}>{saving ? "Saving…" : "Save changes"}</button></div>
         </section>}
+        </fieldset>
       </main>
     </div>
   );
@@ -632,6 +807,7 @@ function ConnectedCommissioning() {
   const population = parameters.values.population?.objectSet;
   const ready = parameters.state === "loaded" || parameters.state === "reloading";
   const vehicleSource = useMemo(() => client(VmVehicleManagementMain), []);
+  const statusSource = useMemo(() => client(HiddenVehicleManagementDropdownMapping), []);
   const source = useMemo(() => {
     if (!ready) return undefined;
     return population ?? client(VehicleManagementByProjectTable1);
@@ -641,6 +817,7 @@ function ConnectedCommissioning() {
     <CommissioningWidget
       source={source}
       vehicleSource={vehicleSource}
+      statusSource={statusSource}
       todayReference={parameters.values.today}
       hostError={parameters.state === "failed" ? "Workshop parameters could not be loaded. Check the widget bindings." : undefined}
       onOpenVehicle={row => emitEvent("openVehicleProject", {
