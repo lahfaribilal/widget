@@ -3,7 +3,7 @@ import { HiddenVehicleManagementDropdownMapping, updateVehicleCommissioning, Veh
 import { FoundryWidget, useFoundryWidgetContext } from "@osdk/widget.client-react";
 import MainConfig from "./main.config.js";
 import { client } from "./client.js";
-import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   DATE_LABELS, EMPTY_FILTERS, PAGE_SIZE, assessCommissioning, changedDates, dateFromDay,
   dayNumber, editDateDraft, formatDate, loadPopulationPage, loadPopulationOptions,
@@ -123,6 +123,9 @@ function DateCell({ field, value, changed, error, context, today, onChange }: {
 }
 
 function Timeline({ row, dates, today }: { row: CommissioningRow; dates: CommissioningDates; today: string }) {
+  const titleId = useId();
+  const assessment = assessCommissioning(dates, today);
+  const ongoing = assessment.phase === "Ongoing";
   const points = [...Object.values(dates), today].map(dayNumber).filter((value): value is number => value !== null);
   const earliest = Math.min(...points);
   const latest = Math.max(...points);
@@ -130,55 +133,114 @@ function Timeline({ row, dates, today }: { row: CommissioningRow; dates: Commiss
   const start = earliest - padding;
   const span = latest - earliest + padding * 2;
   const position = (day: number) => `${(day - start) / span * 100}%`;
-  const todayPosition = position(dayNumber(today)!);
-  const ticks = Array.from({ length: 5 }, (_, index) => start + Math.round(span * index / 4));
-  const assessment = assessCommissioning(dates, today);
+  const todayDay = dayNumber(today)!;
+  const todayPosition = position(todayDay);
+  const ticks = points.length > 1 ? Array.from({ length: 5 }, (_, index) => start + Math.round(span * index / 4)) : [];
+  const dayCount = (days: number) => `${Math.abs(days)} ${Math.abs(days) === 1 ? "day" : "days"}`;
+  const planEnd = dayNumber(dates.comOutTheory);
+  const realEnd = ongoing ? todayDay : dayNumber(dates.comOutReal);
+  const endDelay = assessment.endDelay;
+  const startDelay = assessment.startDelay;
+  let startSummary: string | undefined;
+  let finishSummary: string | undefined;
+  if (assessment.tone !== "invalid") {
+    if (startDelay !== null) {
+      if (!dates.comInReal) startSummary = `Start overdue by ${dayCount(startDelay)}`;
+      else if (startDelay === 0) startSummary = "Started as planned";
+      else startSummary = `Started ${dayCount(startDelay)} ${startDelay < 0 ? "early" : "late"}`;
+    }
+    if (endDelay !== null) {
+      if (ongoing) {
+        finishSummary = endDelay === 0 ? "Planned end today"
+          : `${dayCount(endDelay)} ${endDelay < 0 ? "until" : "past"} planned end`;
+      } else {
+        finishSummary = endDelay === 0 ? "Finished as planned"
+          : `Finished ${dayCount(endDelay)} ${endDelay < 0 ? "early" : "late"}`;
+      }
+    }
+  }
+  const finishGap = finishSummary && planEnd !== null && realEnd !== null && planEnd !== realEnd
+    ? { planEnd, realEnd, start: Math.min(planEnd, realEnd), end: Math.max(planEnd, realEnd) } : undefined;
 
-  function lane(first: string | null, last: string | null, kind: "theory" | "real") {
+  function lane(firstField: DateField, lastField: DateField, kind: "theory" | "real") {
+    const first = dates[firstField];
+    const error = assessment.errors[firstField] || assessment.errors[lastField];
+    const toToday = kind === "real" && ongoing && !error;
+    const last = toToday ? today : dates[lastField];
     const firstDay = dayNumber(first);
     const lastDay = dayNumber(last);
-    const drawable = firstDay !== null && lastDay !== null && lastDay >= firstDay;
-    const endpoints = new Set([firstDay, lastDay].filter((day): day is number => day !== null));
-    const unavailable = !endpoints.size ? (kind === "real" ? "Not started" : "Theory dates missing")
-      : firstDay === null ? "Start missing" : lastDay === null ? "End missing" : "End before start";
+    const drawable = !error && firstDay !== null && lastDay !== null;
+    let range: string | undefined;
+    let note = error;
+    if (firstDay !== null && lastDay !== null) {
+      if (toToday) range = `${formatDate(first)} to Today`;
+      else if (first === last) range = formatDate(first);
+      else range = `${formatDate(first, first?.slice(0, 4) !== last?.slice(0, 4))} – ${formatDate(last)}`;
+      if (!note && toToday) note = "Ongoing";
+    } else if (firstDay !== null) {
+      range = `Start ${formatDate(first)}`;
+      note ||= "End missing";
+    } else if (lastDay !== null && !toToday) {
+      range = `End ${formatDate(last)}`;
+      note ||= "Start missing";
+    } else {
+      note ||= kind === "real" ? "Not started" : "Theory dates missing";
+    }
     return (
-      <div className={`timeline-lane ${kind}`}>
-        {ticks.map(tick => <i key={tick} className="timeline-gridline" style={{ left: position(tick) }} />)}
-        {drawable ? (
-          <span className={`timeline-bar ${kind}${kind === "real" && !dates.comOutReal ? " ongoing" : ""}`}
-            style={{ left: position(firstDay), width: `${Math.max(0.5, (lastDay - firstDay) / span * 100)}%` }}
-            title={`${formatDate(first)} to ${kind === "real" && !dates.comOutReal ? "today" : formatDate(last)}`} />
-        ) : (
-          <>
-            {[...endpoints].map(day => <span key={day} className={`timeline-endpoint ${kind}`} style={{ left: position(day) }} />)}
-            <span className="timeline-unavailable">
-              <span>{unavailable}</span>
-            </span>
-          </>
-        )}
-        <i className="today-marker" style={{ left: todayPosition }} />
-      </div>
+      <Fragment>
+        <div className={`timeline-lane-info ${kind}`}>
+          <strong>{kind === "theory" ? "Theory" : "Real"}</strong>
+          {range && <span>{range}</span>}
+          {note && <span className={error ? "timeline-error" : undefined}>{note}</span>}
+        </div>
+        <div className={`timeline-lane ${kind}`} aria-hidden="true">
+          {finishGap && <i className="timeline-finish-guide planned" style={{ left: position(finishGap.planEnd) }} />}
+          {finishGap && kind === "real" && <i className="timeline-finish-guide actual" style={{ left: position(finishGap.realEnd) }} />}
+          {drawable && firstDay < lastDay && <i className={`timeline-bar${toToday ? " ongoing" : ""}`}
+            style={{ left: position(firstDay), width: `${(lastDay - firstDay) / span * 100}%` }} />}
+          {firstDay !== null && firstDay !== lastDay &&
+            <i className="timeline-endpoint start" style={{ left: position(firstDay) }} />}
+          {lastDay !== null &&
+            <i className={`timeline-endpoint end${toToday ? " ongoing" : ""}`} style={{ left: position(lastDay) }} />}
+        </div>
+      </Fragment>
     );
   }
 
   return (
-    <div className="timeline-detail" data-tone={assessment.tone}>
-      <div className="timeline-heading"><strong>Theory / Real timeline</strong><span>{row.project || "Unspecified project"} · {formatDate(today)}</span></div>
-      <div className="timeline-chart" role="img"
-        aria-label={`Theory ${formatDate(dates.comInTheory)} to ${formatDate(dates.comOutTheory)}. Real ${formatDate(dates.comInReal)} to ${dates.comOutReal ? formatDate(dates.comOutReal) : dates.comInReal ? "today, ongoing" : "not started"}. ${assessment.label}.`}>
-        <div className="timeline-axis">
-          <span className="today-tag" style={{ left: todayPosition }}>Today</span>
-          {ticks.map(tick => <span key={tick} className="axis-tick" style={{ left: position(tick) }}>{formatDate(dateFromDay(tick), false)}</span>)}
+    <section className="timeline-detail" data-tone={assessment.tone} aria-labelledby={titleId}>
+      <div className="timeline-panel">
+        <header className="timeline-heading">
+          <div><h3 id={titleId}>Theory / Real timeline</h3><span>{row.project || "Unspecified project"}</span></div>
+          {startSummary && <p>{startSummary}</p>}
+        </header>
+        <time className="sr-only" dateTime={today}>Today, {formatDate(today)}</time>
+        <div className="timeline-chart">
+          <div className="timeline-axis" aria-hidden="true">
+            <span className="timeline-today-tag" style={{ "--today-position": todayPosition } as CSSProperties}>
+              Today · {formatDate(today, false)}
+            </span>
+            {ticks.map((tick, index) => <span key={tick} className="timeline-tick" data-index={index}
+              style={{ left: position(tick) }}>{formatDate(dateFromDay(tick), false)}</span>)}
+          </div>
+          <div className="timeline-grid" aria-hidden="true">
+            {ticks.map(tick => <i key={tick} className="timeline-gridline" style={{ left: position(tick) }} />)}
+            <i className="timeline-today-line" style={{ left: todayPosition }} />
+          </div>
+          {lane("comInTheory", "comOutTheory", "theory")}
+          {lane("comInReal", "comOutReal", "real")}
+          {finishSummary && (
+            <div className={`timeline-finish${finishGap ? " has-gap" : ""}`}>
+              {finishGap && <i className="timeline-bracket" aria-hidden="true"
+                style={{ left: position(finishGap.start), right: `${(start + span - finishGap.end) / span * 100}%` }} />}
+              <strong style={finishGap ? { "--finish-center": position((finishGap.start + finishGap.end) / 2) } as CSSProperties : undefined}>
+                {finishSummary}
+              </strong>
+            </div>
+          )}
         </div>
-        <span className="lane-label">Theory</span>{lane(dates.comInTheory, dates.comOutTheory, "theory")}
-        <span className="lane-label real">Real{dates.comInReal && !dates.comOutReal ? " · to date" : ""}</span>
-        {lane(dates.comInReal, dates.comOutReal || (dates.comInReal ? today : null), "real")}
       </div>
-      <div className="timeline-notes">
-        <span>{assessment.startDelay === null ? "Start comparison unavailable" : `Start difference ${assessment.startDelay > 0 ? "+" : ""}${assessment.startDelay} d`}</span>
-        <span>{assessment.endDelay === null ? "End comparison unavailable" : `${dates.comOutReal ? "Real end" : "Today"} ${assessment.endDelay > 0 ? "+" : ""}${assessment.endDelay} d against Theory end`}</span>
-      </div>
-    </div>
+    </section>
   );
 }
 
@@ -803,7 +865,9 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
         </div>}
 
         <p className="table-scroll-hint">Scroll the table to view dates and actions <span aria-hidden="true">↔</span></p>
-        <div className="table-region" role="region" aria-label="Commissioning population">
+        <div className="table-region" role="region" aria-label="Commissioning population" onScroll={({ currentTarget }) => {
+          currentTarget.toggleAttribute("data-scrolled", currentTarget.scrollTop > 0);
+        }}>
           <table className="commissioning-table" aria-label="Commissioning dates and assessment by vehicle and project">
             <colgroup><col className="context-column" /><col className="status-column" /><col className="assessment-column" /></colgroup>
             <colgroup><col className="basis-column" /><col className="date-column" span={2} /><col className="duration-column" /></colgroup>
