@@ -29,8 +29,9 @@ interface WidgetProps {
 
 const NO_OPTIONS: FilterOption[] = [];
 
-function FilterMenu({ label, options, selected, loading, onChange, countUnit, appearance }: {
+function FilterMenu({ label, allLabel = `All ${label.toLowerCase()}`, options, selected, loading, onChange, countUnit, appearance }: {
   label: string;
+  allLabel?: string;
   options: FilterOption[];
   selected: string[];
   loading: boolean;
@@ -49,7 +50,7 @@ function FilterMenu({ label, options, selected, loading, onChange, countUnit, ap
       <span className="field-label">{label}</span>
       <details className="filter-menu" onToggle={event => setOpen(event.currentTarget.open)}>
         <summary aria-busy={loading} className={selected.length ? "has-selection" : undefined}>
-          <span><span className="sr-only">{label} · </span>{selected.length ? `${selected.length} selected` : loading ? "Loading choices…" : `All ${label.toLowerCase()}`}</span>
+          <span><span className="sr-only">{label} · </span>{selected.length ? `${selected.length} selected` : loading ? "Loading choices…" : allLabel}</span>
           <span className="chevron" aria-hidden="true" />
         </summary>
         {open && <div className="filter-options" role="group" aria-label={label}>
@@ -113,7 +114,7 @@ function DateCell({ field, value, changed, error, context, today, onChange }: {
           aria-label={`Edit ${DATE_LABELS[field]} for ${context}, ${formatDate(value)}`}
           aria-describedby={error ? errorId : undefined}
           onClick={() => setEditing(true)}>
-          <span>{formatDate(value)}</span><span className="edit-mark" aria-hidden="true" />
+          <span>{value ? formatDate(value) : "—"}</span><span className="edit-mark" aria-hidden="true" />
         </button>
       )}
       {error && <span id={errorId} className="field-error">{error}</span>}
@@ -187,6 +188,7 @@ const STATUS_APPEARANCE = new Map([
   ["blocking point", "red"],
   ["workshop activities", "brown"],
   ["in transit/shipment", "blue"],
+  ["shipment", "blue"],
   ["flying test", "teal"],
   ["update xcu", "navy"],
   ["commissioning phase 1", "purple1"],
@@ -682,22 +684,27 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
       <main>
         <fieldset className="widget-controls" disabled={saving}>
         <legend className="sr-only">Commissioning table and editing controls</legend>
-        <div className="page-heading">
-          <h1>Commissioning</h1>
-          <div className="assessment-date"><span className="calendar-mark" aria-hidden="true" /><span>Assessment date</span><strong>{validToday ? formatDate(today) : today}</strong></div>
-        </div>
+        <div className="widget-layout">
+        <header className="page-heading">
+          <div className="heading-copy">
+            <p className="heading-context">XCODE V2 / VEHICLE MANAGEMENT / POPULATION</p>
+            <h1>Commissioning overview</h1>
+            <p className="heading-description">Compare Theory and Real dates. Assess delays. Edit dates and project statuses across your population.</p>
+          </div>
+          <div className="assessment-date"><i className="calendar-mark" aria-hidden="true" /><div><span>Assessment date</span><strong>{validToday ? formatDate(today) : today}</strong></div></div>
+        </header>
 
         <section className="population-filters" aria-label="Population filters">
           <label className="filter-field vehicle-search"><span className="field-label">Find a vehicle</span>
-            <span className="search-control"><i className="search-mark" aria-hidden="true" /><input type="search" placeholder="VIN, vehicle ID, Contremarque, or title prefix" value={filters.search}
+            <span className="search-control"><i className="search-mark" aria-hidden="true" /><input type="search" placeholder="VIN, ID, title prefix or contremarque" value={filters.search}
               onChange={event => { setFilters(previous => ({ ...previous, search: event.target.value })); setReviewingDrafts(false); }} /></span>
           </label>
           <FilterMenu label="Projects" options={options?.projects ?? NO_OPTIONS} selected={filters.projects} loading={!options && !optionsError}
             onChange={projects => { setFilters(previous => ({ ...previous, projects })); setReviewingDrafts(false); }} />
-          <FilterMenu label="Statuses" appearance={statusAppearance} countUnit={options ? "project follow-ups" : undefined} options={options?.statuses ?? NO_OPTIONS} selected={filters.statuses} loading={!options && !optionsError}
+          <FilterMenu label="Current project status" allLabel="All statuses" appearance={statusAppearance} countUnit={options ? "project follow-ups" : undefined} options={options?.statuses ?? NO_OPTIONS} selected={filters.statuses} loading={!options && !optionsError}
             onChange={statuses => { setFilters(previous => ({ ...previous, statuses })); setReviewingDrafts(false); }} />
           <div className="filter-field characteristics-trigger">
-            <span className="field-label">Characteristics</span>
+            <span className="field-label">Vehicle characteristics</span>
             <button type="button" ref={characteristicButton} aria-expanded={characteristicsOpen} aria-controls={characteristicPanelId} className={characteristicCount ? "has-selection" : undefined}
               onClick={() => setCharacteristicsOpen(value => !value)}>
               <span>{characteristicCount ? `${characteristicCount} selected values` : "All characteristics"}</span><span className="chevron" aria-hidden="true" />
@@ -764,12 +771,9 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
 
         <section className="results-panel" aria-label="Vehicle-project follow-ups">
         <div className="table-toolbar">
-          <div className="population-scope">
-            <h2>{reviewingDrafts ? "Modified follow-ups" : "Vehicle-project follow-ups"}</h2>
-            <span className="population-count" role="status">{reviewingDrafts ? `${draftRows.length.toLocaleString()} ${draftRows.length === 1 ? "follow-up" : "follow-ups"} with drafts`
-              : totals ? `${totals.vehicles.toLocaleString()} vehicles · ${totals.associations.toLocaleString()} project follow-ups`
-              : countsError ? "Population totals unavailable" : "Counting population…"}</span>
-          </div>
+          <span className="population-count" role="status">{reviewingDrafts ? <><strong>{draftRows.length.toLocaleString()}</strong> {draftRows.length === 1 ? "follow-up" : "follow-ups"} with drafts</>
+            : totals ? <><strong>{totals.vehicles.toLocaleString()}</strong> vehicles <span className="population-separator">·</span> <strong>{totals.associations.toLocaleString()}</strong> project follow-ups</>
+            : countsError ? "Population totals unavailable" : "Counting population…"}</span>
           <div className="table-tools">
             <label className="unfinished-toggle"><input type="checkbox" checked={filters.unfinishedOnly}
               onChange={event => { setFilters(previous => ({ ...previous, unfinishedOnly: event.target.checked })); setReviewingDrafts(false); }} />Only unfinished commissioning</label>
@@ -810,12 +814,17 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
                   {(Object.keys(IDENTIFIER_LABELS) as VehicleIdentifier[]).map(value => <option key={value} value={value}>{IDENTIFIER_LABELS[value]}</option>)}
                 </select>
               </th>
-              <th scope="col" rowSpan={2}>Project status</th><th scope="col" rowSpan={2}>Delivery assessment</th>
-              <th scope="colgroup" colSpan={4} className="dates-heading">Commissioning dates</th>
+              <th scope="col" rowSpan={2}>Current project status</th><th scope="col" rowSpan={2}>Delivery assessment</th>
+              <th scope="colgroup" colSpan={4} className="dates-heading">
+                <div className="dates-heading-content">
+                  <span>Commissioning dates</span>
+                  <span className="date-edit-hint"><i className="edit-mark" aria-hidden="true" />Select a date to edit</span>
+                </div>
+              </th>
               <th scope="col" rowSpan={2}>Actions</th>
             </tr><tr className="date-headings">
               <th scope="col"><span className="sr-only">Theory or Real</span></th><th scope="col">Start</th><th scope="col">End</th>
-              <th scope="col" className="duration-heading">Duration</th>
+              <th scope="col" className="duration-heading">Duration <span>calendar days</span></th>
             </tr></thead>
             <tbody>
               {!validToday ? <tr><td colSpan={8} className="table-state"><strong>Invalid Today reference</strong><p>Set the Today parameter to a valid YYYY-MM-DD calendar date.</p></td></tr>
@@ -823,7 +832,7 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
                 : loading && !reviewingDrafts ? <tr><td colSpan={8} className="table-state"><span className="loading-indicator" aria-hidden="true" /><strong role="status">{source ? "Loading vehicle-project records" : "Waiting for Workshop parameters"}</strong><p>Loading up to {PAGE_SIZE} records for this page</p></td></tr>
                 : !visible.length ? <tr><td colSpan={8} className="table-state"><strong>{reviewingDrafts ? "No modified follow-ups" : "No follow-ups in this view"}</strong>
                   <p>{reviewingDrafts ? "All drafts in this view have been cleared." : pageState.nextPageToken ? "Continue to the next page to view more results." : hasFilters ? "Adjust the population filters to broaden your results." : "No vehicle-project associations were returned for this population."}</p></td></tr>
-                : visible.map(row => {
+                : visible.map((row, index) => {
                   const draft = drafts.get(row.key);
                   const dates = draft?.dates ?? row.dates;
                   const values = draft ? projectValues(draft) : row;
@@ -835,6 +844,7 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
                   const editorId = `editor-${encodeURIComponent(row.key)}`;
                   const isEditing = editorRow?.key === row.key;
                   const assessment = assessCommissioning(dates, today);
+                  const noDates = Object.values(dates).every(date => date === null);
                   const warnings = assessment.warnings.filter(warning => !assessment.detail.includes(warning));
                   const dirty = Boolean(draft || sharedComment);
                   const isExpanded = expanded.has(row.key);
@@ -847,7 +857,7 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
                     onChange={value => setDrafts(previous => editDateDraft(previous, row, field, value))} />;
                   return (
                     <Fragment key={row.key}>
-                      <tr className="theory-row" data-editing={isEditing || undefined}>
+                      <tr className="theory-row" data-editing={isEditing || undefined} data-alternate={index % 2 === 1 || undefined}>
                         <td rowSpan={2} className="vehicle-context">
                           <button type="button" className="vehicle-link" disabled={!row.vehicleFound}
                             title={!row.vehicleFound ? "Linked vehicle unavailable" : "Open vehicle details"}
@@ -875,10 +885,15 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
                             }}><i className="comment-mark" aria-hidden="true" />Shared comment{sharedComment ? " · Edited" : ""}</button>
                           {validation.operational && <span className="field-error">{validation.operational}</span>}
                         </td>
-                        <td rowSpan={2} className="assessment-cell"><span className="progress-phase">{assessment.phase}</span>
-                          <div className="assessment-result"><span className={`result-pill ${assessment.tone}`}>{assessment.label}</span>{assessment.endDelay !== null && assessment.endDelay > 0 && <span className="delay-value">+{assessment.endDelay} d</span>}</div>
-                          <span className="assessment-detail">{assessment.detail}</span>
-                          {warnings.length > 0 && <span className="date-warning">{warnings.join(" · ")}</span>}
+                        <td rowSpan={2} className="assessment-cell">
+                          {noDates ? <>
+                            <span className="progress-phase">{assessment.phase}</span>
+                            <span className="assessment-detail">Theory dates missing</span>
+                          </> : <>
+                            <div className="assessment-result"><span className={`result-pill ${assessment.tone}`}>{assessment.label}</span>{assessment.endDelay !== null && assessment.endDelay > 0 && <span className="delay-value">+{assessment.endDelay} d</span>}</div>
+                            <span className="assessment-detail">{assessment.phase} · {assessment.detail}</span>
+                            {warnings.length > 0 && <span className="date-warning">{warnings.join(" · ")}</span>}
+                          </>}
                           {pendingCompletion && <span className="pending-completion">Leaves unfinished view after save</span>}
                         </td>
                         <td><span className="basis-label">Theory</span></td>{dateCell("comInTheory")}{dateCell("comOutTheory")}
@@ -955,6 +970,7 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
           </div>
           <div className="draft-actions"><button type="button" className="outline-button" onClick={resetAll}>Reset changes</button><button type="button" className="primary-button" disabled={saving || invalidDrafts > 0 || !validToday} onClick={() => void saveChanges()}>{saving ? "Saving…" : "Save changes"}</button></div>
         </section>}
+        </div>
         </fieldset>
       </main>
       {detailsRow && <VehicleDetailsDrawer row={detailsRow} draft={drafts.get(detailsRow.key)}
