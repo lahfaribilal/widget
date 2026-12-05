@@ -370,6 +370,18 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
   useEffect(() => { if (editorRow) editorClose.current?.focus(); }, [editorRow]);
 
   useEffect(() => {
+    const region = root.current?.querySelector<HTMLElement>(".table-region");
+    if (!region) return;
+    // Measure the scroll viewport without a size container inside the fieldset.
+    // clientWidth excludes the vertical scrollbar, keeping detail panels in view.
+    const updateWidth = () => region.style.setProperty("--table-viewport-width", `${region.clientWidth}px`);
+    updateWidth();
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(region);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
     if (!editorOpen) return;
     const controller = new AbortController();
     setStatusChoices({ values: [], loading: true, error: "" });
@@ -787,7 +799,7 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
         </div>}
 
         <p className="table-scroll-hint">Scroll the table to view dates and actions <span aria-hidden="true">↔</span></p>
-        <div className="table-region" role="region" aria-label="Commissioning population" tabIndex={0}>
+        <div className="table-region" role="region" aria-label="Commissioning population">
           <table className="commissioning-table" aria-label="Commissioning dates and assessment by vehicle and project">
             <colgroup><col className="context-column" /><col className="status-column" /><col className="assessment-column" /></colgroup>
             <colgroup><col className="basis-column" /><col className="date-column" span={2} /><col className="duration-column" /></colgroup>
