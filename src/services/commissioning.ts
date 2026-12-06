@@ -11,6 +11,7 @@ export type VehicleSource = ObjectSet<VmVehicleManagementMain>;
 export type StatusSource = ObjectSet<HiddenVehicleManagementDropdownMapping>;
 export const VEHICLE_FIELDS = ["title", "title_", "vin", "vehicleId", "contremarque"] as const;
 export const CHARACTERISTIC_LABELS = {
+  vehicleId: "Vehicle ID", contremarque: "Contremarque", vin: "VIN", usageType: "Usage Type",
   energy: "Energy", silh: "Model / silhouette", step: "Build step", powertrain: "Powertrain",
   drivetrain: "Transmission / drivetrain", aee: "E/E architecture", program: "Program",
   plateform: "Platform", regulation: "Regulation",
@@ -161,6 +162,32 @@ export interface PopulationFilters {
 export const EMPTY_FILTERS: PopulationFilters = {
   search: "", projects: [], statuses: [], unfinishedOnly: false, characteristics: {},
 };
+
+export const SHARED_FILTER_FIELDS = ["projects", "statuses", ...CHARACTERISTIC_FIELDS] as const;
+export type SharedFilterField = typeof SHARED_FILTER_FIELDS[number];
+export type SharedFilters = Partial<Record<SharedFilterField, string[]>>;
+
+export function sharedFilterValues(filters: PopulationFilters, field: SharedFilterField): string[] {
+  return field === "projects" || field === "statuses" ? filters[field] : filters.characteristics?.[field] ?? [];
+}
+
+export function sameSelection(left: readonly string[] = [], right: readonly string[] = []): boolean {
+  return JSON.stringify([...new Set(left)].sort()) === JSON.stringify([...new Set(right)].sort());
+}
+
+/** Only apply changed host fields, so a delayed echo cannot erase another pending local selection. */
+export function syncSharedFilters(current: PopulationFilters, previous: SharedFilters, incoming: SharedFilters): PopulationFilters {
+  let result = current;
+  for (const field of SHARED_FILTER_FIELDS) {
+    if (sameSelection(previous[field], incoming[field])) continue;
+    const values = [...new Set(incoming[field] ?? [])];
+    if (sameSelection(sharedFilterValues(result, field), values)) continue;
+    result = field === "projects" || field === "statuses"
+      ? { ...result, [field]: values }
+      : { ...result, characteristics: { ...result.characteristics, [field]: values } };
+  }
+  return result;
+}
 
 const DAY_MS = 86_400_000;
 
@@ -339,42 +366,6 @@ export function buildPopulationFilter(filters: PopulationFilters, vehicleKeys: r
   ] });
   if (filters.unfinishedOnly) conditions.push({ comOutReal: { $isNull: true } });
   return conditions.length ? { $and: conditions } : undefined;
-}
-
-/** Read only identities from the home population, once per host population change. */
-export async function loadWorkshopVehicleKeys(vehicles: VehicleSource, signal: AbortSignal): Promise<string[]> {
-  const keys = new Set<string>();
-  const seenCursors = new Set<string>();
-  let cursor: string | undefined;
-  do {
-    signal.throwIfAborted();
-    const page = await vehicles.fetchPage({
-      $select: ["title"], $pageSize: CHOICE_PAGE_SIZE, $nextPageToken: cursor, $snapshot: true,
-    });
-    signal.throwIfAborted();
-    for (const vehicle of page.data) if (vehicle.title) keys.add(vehicle.title);
-    cursor = page.nextPageToken;
-    if (cursor && seenCursors.has(cursor)) throw new Error("Home vehicle population returned a repeated page token. Reload the widget.");
-    if (cursor) seenCursors.add(cursor);
-  } while (cursor);
-  return [...keys];
-}
-
-/** Inherited constraints apply before local filters, facets, counts and pagination. */
-export function scopeWorkshopPopulation(
-  source: PopulationSource, vehicleKeys: readonly string[] | undefined,
-  projects: string[] = [], statuses: string[] = [],
-): PopulationSource {
-  const conditions: PopulationCondition[] = [];
-  const selection = buildPopulationFilter({ ...EMPTY_FILTERS, projects, statuses });
-  if (selection) conditions.push(selection);
-  if (vehicleKeys !== undefined) {
-    // An empty bound population must never fall back to all associations.
-    conditions.push(vehicleKeys.length
-      ? { $or: [...new Set(vehicleKeys)].map(key => ({ pkLink: { $eq: key } })) }
-      : { $and: [{ pkLink: { $eq: "" } }, { pkLink: { $eq: "no-matching-vehicle" } }] });
-  }
-  return conditions.length ? source.where({ $and: conditions }) : source;
 }
 
 /** Search business fields across all vehicles, then match their titles to association pkLink values. */

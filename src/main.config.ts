@@ -1,4 +1,4 @@
-import { VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
+import { VehicleManagementByProjectTable1 } from "@custom-widget/sdk";
 import { defineConfig } from "@osdk/widget.client";
 
 export default defineConfig({
@@ -7,13 +7,21 @@ export default defineConfig({
   description: "Commissioning dates and delivery assessment by vehicle and project",
   type: "workshop",
   parameters: {
-    filteredVehicles: {
-      displayName: "Home filtered vehicle population",
-      type: "objectSet",
-      allowedType: VmVehicleManagementMain,
-    },
-    selectedProjects: { displayName: "Home selected projects", type: "array", subType: "string" },
-    selectedStatuses: { displayName: "Home selected statuses", type: "array", subType: "string" },
+    selectedProjects: { displayName: "Shared projects", type: "array", subType: "string" },
+    selectedStatuses: { displayName: "Shared statuses", type: "array", subType: "string" },
+    selectedVehicleIds: { displayName: "Shared Vehicle IDs", type: "array", subType: "string" },
+    selectedContremarques: { displayName: "Shared Contremarques", type: "array", subType: "string" },
+    selectedVins: { displayName: "Shared VINs", type: "array", subType: "string" },
+    selectedSteps: { displayName: "Shared Steps", type: "array", subType: "string" },
+    selectedDrivetrains: { displayName: "Shared Drivetrains", type: "array", subType: "string" },
+    selectedEnergies: { displayName: "Shared Energies", type: "array", subType: "string" },
+    selectedSilhs: { displayName: "Shared Silhouettes", type: "array", subType: "string" },
+    selectedUsageTypes: { displayName: "Shared Usage Types", type: "array", subType: "string" },
+    selectedPowertrains: { displayName: "Shared Powertrains", type: "array", subType: "string" },
+    selectedAees: { displayName: "Shared E/E architectures", type: "array", subType: "string" },
+    selectedPrograms: { displayName: "Shared Programs", type: "array", subType: "string" },
+    selectedPlatforms: { displayName: "Shared Platforms", type: "array", subType: "string" },
+    selectedRegulations: { displayName: "Shared Regulations", type: "array", subType: "string" },
     population: {
       displayName: "Vehicle-project population",
       type: "objectSet",
@@ -24,6 +32,21 @@ export default defineConfig({
     selectedProjectKey: { displayName: "Selected vehicle-project key", type: "string" },
   },
   events: {
+    projectsChanged: { displayName: "Shared projects changed", parameterUpdateIds: ["selectedProjects"] },
+    statusesChanged: { displayName: "Shared statuses changed", parameterUpdateIds: ["selectedStatuses"] },
+    vehicleIdsChanged: { displayName: "Shared Vehicle IDs changed", parameterUpdateIds: ["selectedVehicleIds"] },
+    contremarquesChanged: { displayName: "Shared Contremarques changed", parameterUpdateIds: ["selectedContremarques"] },
+    vinsChanged: { displayName: "Shared VINs changed", parameterUpdateIds: ["selectedVins"] },
+    stepsChanged: { displayName: "Shared Steps changed", parameterUpdateIds: ["selectedSteps"] },
+    drivetrainsChanged: { displayName: "Shared Drivetrains changed", parameterUpdateIds: ["selectedDrivetrains"] },
+    energiesChanged: { displayName: "Shared Energies changed", parameterUpdateIds: ["selectedEnergies"] },
+    silhsChanged: { displayName: "Shared Silhouettes changed", parameterUpdateIds: ["selectedSilhs"] },
+    usageTypesChanged: { displayName: "Shared Usage Types changed", parameterUpdateIds: ["selectedUsageTypes"] },
+    powertrainsChanged: { displayName: "Shared Powertrains changed", parameterUpdateIds: ["selectedPowertrains"] },
+    aeesChanged: { displayName: "Shared E/E architectures changed", parameterUpdateIds: ["selectedAees"] },
+    programsChanged: { displayName: "Shared Programs changed", parameterUpdateIds: ["selectedPrograms"] },
+    platformsChanged: { displayName: "Shared Platforms changed", parameterUpdateIds: ["selectedPlatforms"] },
+    regulationsChanged: { displayName: "Shared Regulations changed", parameterUpdateIds: ["selectedRegulations"] },
     openVehicleProject: {
       displayName: "Open Vehicle Project",
       parameterUpdateIds: ["selectedVehicleKey", "selectedProjectKey"],

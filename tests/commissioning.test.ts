@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
+import { stripTypeScriptTypes } from "node:module";
 import {
   EMPTY_FILTERS, PAGE_SIZE, PROJECT_FIELDS, assessCommissioning, dayNumber, daysBetween, editDateDraft,
   buildPopulationFilter, loadPopulationPage, loadPopulationOptions, loadPopulationCounts, normalizeProjectPage, populationFilterKey, validateDates,
-  loadWorkshopVehicleKeys, scopeWorkshopPopulation,
+  SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection, syncSharedFilters,
+  type SharedFilters,
   loadVehiclesForPage, searchVehicleKeys, VEHICLE_FIELDS, IDENTIFIER_LABELS, vehicleIdentifierText,
   type VehicleRecord, type VehicleSource,
   CHARACTERISTIC_FIELDS, buildCharacteristicFilter, loadCharacteristicOptions,
@@ -178,68 +180,98 @@ function population(): ProjectRecord[] {
 
 const signal = () => new AbortController().signal;
 
-test("home project and status selections must match the same eligible association", async () => {
+test("shared project and status selections match the same association, and clearing broadens the scope", async () => {
   const source = mockSource([
     { $primaryKey: "v1-A", pkLink: "v1", projectConecned: "A", status: "Flying Test" },
     { $primaryKey: "v1-B", pkLink: "v1", projectConecned: "B", status: "Customer Usage" },
     { $primaryKey: "v2-A", pkLink: "v2", projectConecned: "A", status: "Customer Usage" },
     { $primaryKey: "outside-A", pkLink: "outside", projectConecned: "A", status: "Customer Usage" },
   ], []);
-  const scoped = scopeWorkshopPopulation(source, ["v1", "v2"], ["A"], ["Customer Usage"]);
-  assert.deepEqual((await loadPopulationPage(scoped, EMPTY_FILTERS, undefined, signal())).rows.map(item => item.key), ["v2-A"]);
-  assert.deepEqual(await loadPopulationCounts(scoped, EMPTY_FILTERS, signal()), { associations: 1, vehicles: 1 });
-  const options = await loadPopulationOptions(scoped, signal());
-  assert.deepEqual(options.projects, [{ value: "A", count: 1 }]);
-  assert.deepEqual(options.statuses, [{ value: "Customer Usage", count: 1 }]);
-  // Local filters intersect the inherited scope; resetting them cannot widen it.
-  assert.equal((await loadPopulationPage(scoped, { ...EMPTY_FILTERS, projects: ["B"] }, undefined, signal())).rows.length, 0);
-  assert.equal((await loadPopulationPage(scoped, EMPTY_FILTERS, undefined, signal())).rows.length, 1);
+  const incoming = { projects: ["A"], statuses: ["Customer Usage"] };
+  const filters = syncSharedFilters(EMPTY_FILTERS, {}, incoming);
+  assert.deepEqual((await loadPopulationPage(source, filters, undefined, signal())).rows.map(item => item.key), ["v2-A", "outside-A"]);
+  assert.deepEqual(await loadPopulationCounts(source, filters, signal()), { associations: 2, vehicles: 2 });
+  const options = await loadPopulationOptions(source, signal(), filters.projects);
+  assert.deepEqual(options.projects, [{ value: "A", count: 3 }, { value: "B", count: 1 }]);
+  const broadened = syncSharedFilters(filters, incoming, { projects: [], statuses: [] });
+  assert.equal((await loadPopulationPage(source, broadened, undefined, signal())).rows.length, 4);
 });
 
-test("an empty bound home population stays empty while absent bindings preserve standalone use", async () => {
-  const source = mockSource(population(), []);
-  const scoped = scopeWorkshopPopulation(source, [], [], []);
-  assert.equal((await loadPopulationPage(scoped, EMPTY_FILTERS, undefined, signal())).rows.length, 0);
-  assert.deepEqual(await loadPopulationCounts(scoped, EMPTY_FILTERS, signal()), { associations: 0, vehicles: 0 });
-  assert.deepEqual((await loadPopulationOptions(scoped, signal())).projects, []);
-  assert.equal(scopeWorkshopPopulation(source, undefined), source);
+test("all shared selections hydrate controls without replacing local search or unfinished state", () => {
+  const incoming: SharedFilters = Object.fromEntries(SHARED_FILTER_FIELDS.map(field => [field, [`${field}-selected`]]));
+  const initial = { ...EMPTY_FILTERS, search: "local search", unfinishedOnly: true };
+  const filters = syncSharedFilters(initial, {}, incoming);
+  for (const field of SHARED_FILTER_FIELDS) assert.deepEqual(sharedFilterValues(filters, field), incoming[field]);
+  assert.equal(filters.search, "local search");
+  assert.equal(filters.unfinishedOnly, true);
+  assert.deepEqual(initial.characteristics, {});
+  assert.equal(syncSharedFilters(filters, incoming, incoming), filters);
 });
 
-test("home scope keeps association pagination and multiple project/status selections", async () => {
-  const source = mockSource(population(), []);
-  const keys = Array.from({ length: 30 }, (_, index) => `vehicle-${index}`);
-  const scoped = scopeWorkshopPopulation(source, keys, ["A", "B"], ["Customer Usage", "Blocking Point"]);
-  const first = await loadPopulationPage(scoped, EMPTY_FILTERS, undefined, signal());
-  const second = await loadPopulationPage(scoped, EMPTY_FILTERS, first.nextPageToken, signal());
-  assert.equal(first.rows.length, PAGE_SIZE);
-  assert.equal(second.rows.length, 10);
-  assert.equal(second.nextPageToken, undefined);
-  assert.deepEqual(await loadPopulationCounts(scoped, EMPTY_FILTERS, signal()), { associations: 60, vehicles: 30 });
+test("shared host echoes preserve concurrent local edits and unbound selections", () => {
+  const incoming = { step: ["X0"], energy: ["BEV"] };
+  let filters = syncSharedFilters(EMPTY_FILTERS, {}, incoming);
+  filters = { ...filters, characteristics: { ...filters.characteristics, step: ["X2"], energy: ["MHEV"], program: ["Local"] } };
+  const echo = { step: ["X2"], energy: ["BEV"] };
+  const merged = syncSharedFilters(filters, incoming, echo);
+  assert.deepEqual(merged.characteristics, { step: ["X2"], energy: ["MHEV"], program: ["Local"] });
+  const cleared = syncSharedFilters(merged, echo, { energy: ["BEV"] });
+  assert.deepEqual(cleared.characteristics?.step, []);
+  assert.deepEqual(cleared.characteristics?.energy, ["MHEV"]);
+  assert.equal(sameSelection(["A", "B"], ["B", "A", "A"]), true);
 });
 
-test("home population reads only keys, follows all pages, deduplicates and propagates failures", async () => {
-  const calls: MockOptions[] = [];
-  const vehicles = { async fetchPage(options: MockOptions) {
-    calls.push(options);
-    return options.$nextPageToken
-      ? { data: [{ title: "v1" }, { title: "v2" }] }
-      : { data: [{ title: "v1" }], nextPageToken: "next" };
-  } } as unknown as VehicleSource;
-  assert.deepEqual(await loadWorkshopVehicleKeys(vehicles, signal()), ["v1", "v2"]);
-  assert.equal(calls.length, 2);
-  for (const call of calls) {
-    assert.deepEqual(call.$select, ["title"]);
-    assert.equal(call.$snapshot, true);
-    assert.equal(call.$pageSize, CHOICE_PAGE_SIZE);
+test("widget selection handlers emit only changed fields, and clearing sends empty arrays", () => {
+  const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const handler = source.slice(source.indexOf("  function setFilters("), source.indexOf("  const [request, setRequest]"));
+  const initial = syncSharedFilters(EMPTY_FILTERS, {}, { step: ["X0"], energy: ["BEV"] });
+  const current = { current: initial };
+  const events: Array<{ field: string; values: string[] }> = [];
+  const update = new Function("filtersRef", "commitFilters", "onSharedFilterChange", "SHARED_FILTER_FIELDS", "sharedFilterValues", "sameSelection",
+    stripTypeScriptTypes(handler) + "\nreturn setFilters;")(current, () => {}, (field: string, values: string[]) => events.push({ field, values }),
+      SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection);
+  update((previous: typeof initial) => ({ ...previous, characteristics: { ...previous.characteristics, step: ["X2"] } }));
+  assert.deepEqual(events, [{ field: "step", values: ["X2"] }]);
+  assert.deepEqual(current.current.characteristics?.energy, ["BEV"]);
+  update((previous: typeof initial) => ({ ...previous, search: "local", unfinishedOnly: true }));
+  assert.equal(events.length, 1);
+  update(EMPTY_FILTERS);
+  assert.deepEqual(events.slice(1), [{ field: "energy", values: [] }, { field: "step", values: [] }]);
+});
+
+test("each widget event updates the matching declared array parameter", () => {
+  const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const handler = source.slice(source.indexOf("  function updateSharedFilter("), source.indexOf("\n\n  return (\n    <CommissioningWidget"));
+  const events: Array<{ name: string; update: { parameterUpdates: Record<string, string[]> } }> = [];
+  const emit = new Function("emitEvent", stripTypeScriptTypes(handler) + "\nreturn updateSharedFilter;")(
+    (name: string, update: { parameterUpdates: Record<string, string[]> }) => events.push({ name, update }));
+  const configSource = readFileSync(new URL("../src/main.config.ts", import.meta.url), "utf8")
+    .replace(/^import .*;\r?$/gm, "").replace("export default defineConfig(", "return defineConfig(");
+  const config = new Function("defineConfig", "VehicleManagementByProjectTable1", configSource)((value: unknown) => value, {});
+  for (const field of SHARED_FILTER_FIELDS) {
+    emit(field, [field]);
+    const event = events.at(-1)!;
+    const parameterIds = config.events[event.name].parameterUpdateIds;
+    assert.equal(parameterIds.length, 1);
+    assert.deepEqual(Object.keys(event.update.parameterUpdates), parameterIds);
+    assert.equal(config.parameters[parameterIds[0]].type, "array");
+    assert.equal(config.parameters[parameterIds[0]].subType, "string");
+    assert.deepEqual(event.update.parameterUpdates[parameterIds[0]], [field]);
   }
-  const repeating = { async fetchPage() { return { data: [], nextPageToken: "same" }; } } as unknown as VehicleSource;
-  await assert.rejects(loadWorkshopVehicleKeys(repeating, signal()), /repeated page token/);
-  const denied = { async fetchPage() { throw new Error("Access denied"); } } as unknown as VehicleSource;
-  await assert.rejects(loadWorkshopVehicleKeys(denied, signal()), /Access denied/);
-  const controller = new AbortController();
-  controller.abort();
-  await assert.rejects(loadWorkshopVehicleKeys(vehicles, controller.signal), /abort/i);
-  assert.equal(calls.length, 2);
+  assert.equal(new Set(events.map(event => event.name)).size, SHARED_FILTER_FIELDS.length);
+});
+
+test("shared selections preserve server pagination and local reset clears every shared field", async () => {
+  const source = mockSource(population(), []);
+  const filters = syncSharedFilters(EMPTY_FILTERS, {}, { projects: ["B"], statuses: ["Customer Usage", "Blocking Point"] });
+  const first = await loadPopulationPage(source, filters, undefined, signal());
+  const second = await loadPopulationPage(source, filters, first.nextPageToken, signal());
+  assert.equal(first.rows.length, PAGE_SIZE);
+  assert.equal(second.rows.length, 20);
+  assert.equal(second.nextPageToken, undefined);
+  assert.deepEqual(await loadPopulationCounts(source, filters, signal()), { associations: 70, vehicles: 35 });
+  for (const field of SHARED_FILTER_FIELDS) assert.deepEqual(sharedFilterValues(EMPTY_FILTERS, field), []);
+  assert.equal((await loadPopulationCounts(source, EMPTY_FILTERS, signal())).associations, 120);
 });
 
 test("status and date drafts combine, preserve independent edits, and disappear only after full reversion", () => {
@@ -732,9 +764,9 @@ test("business search handles whitespace, repeated cursors, cancellation and fai
   await assert.rejects(loadPopulationCounts(source, filters, signal(), denied), /Search denied/);
 });
 
-test("all nine confirmed characteristic properties exist as strings in the vehicle schema", () => {
+test("all identity, usage and characteristic filter properties exist as strings in the vehicle schema", () => {
   const schema = JSON.parse(readFileSync(new URL("../../docs/vehicle-management-main/schema.json", import.meta.url), "utf8"));
-  assert.equal(CHARACTERISTIC_FIELDS.length, 9);
+  assert.equal(CHARACTERISTIC_FIELDS.length, 13);
   for (const field of CHARACTERISTIC_FIELDS) assert.ok(schema.properties.some((property: { apiName: string; type: string }) => property.apiName === field && property.type === "String"));
 });
 
@@ -778,6 +810,27 @@ test("characteristics intersect business search and association VIN search, exis
   assert.equal(drafts.get("own-vin")?.dates.comInReal, today);
 });
 
+test("shared Vehicle ID, Contremarque, VIN and Usage Type match exact vehicle values with association status", async () => {
+  const projects = mockSource([
+    { $primaryKey: "matching", pkLink: "v1", projectConecned: "A", status: "Ready" },
+    { $primaryKey: "other-project", pkLink: "v1", projectConecned: "B", status: "Ready" },
+    { $primaryKey: "other-status", pkLink: "v1", projectConecned: "A", status: "Other" },
+    { $primaryKey: "prefix-only", pkLink: "v2", projectConecned: "A", status: "Ready" },
+    { $primaryKey: "other-usage", pkLink: "v3", projectConecned: "A", status: "Ready" },
+  ], []);
+  const vehicles = searchableVehicles([
+    { title: "v1", vehicleId: "ID1", contremarque: "CM1", vin: "VIN1", usageType: "Development" },
+    { title: "v2", vehicleId: "ID12", contremarque: "CM1", vin: "VIN1", usageType: "Development" },
+    { title: "v3", vehicleId: "ID1", contremarque: "CM1", vin: "VIN1", usageType: "Fleet" },
+  ], []);
+  const incoming = { projects: ["A"], statuses: ["Ready"], vehicleId: ["ID1"], contremarque: ["CM1"], vin: ["VIN1"], usageType: ["Development"] };
+  const filters = syncSharedFilters(EMPTY_FILTERS, {}, incoming);
+  assert.deepEqual((await loadPopulationPage(projects, filters, undefined, signal(), vehicles)).rows.map(item => item.key), ["matching"]);
+  assert.deepEqual(await loadPopulationCounts(projects, filters, signal(), vehicles), { associations: 1, vehicles: 1 });
+  const broadened = syncSharedFilters(filters, incoming, { ...incoming, vehicleId: [], usageType: [] });
+  assert.equal((await loadPopulationCounts(projects, broadened, signal(), vehicles)).associations, 3);
+});
+
 test("characteristic matching spans every vehicle page and excludes all rows when no vehicles match", async () => {
   const records = population();
   const projects = mockSource(records, []);
@@ -810,7 +863,7 @@ test("characteristic choices cover all selected-project pages, count distinct ve
   const options = await loadCharacteristicOptions(projects, vehicles, ["A"], signal());
   assert.deepEqual(options.energy, [{ value: "BEV", count: 31 }, { value: "MHEV", count: 30 }]);
   assert.deepEqual(options.aee, [{ value: "", count: 61 }]);
-  assert.equal(Object.keys(options).length, 9);
+  assert.equal(Object.keys(options).length, CHARACTERISTIC_FIELDS.length);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].options.$pageSize, CHOICE_PAGE_SIZE);
   assert.deepEqual(calls[0].options.$select, ["title", ...CHARACTERISTIC_FIELDS]);

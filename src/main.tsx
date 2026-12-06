@@ -11,7 +11,8 @@ import {
   CHARACTERISTIC_FIELDS, CHARACTERISTIC_LABELS, createCharacteristicOptionsLoader, type CharacteristicOptions,
   buildSaveOperations, changedProjectFields, editCommentDraft, editStatusDraft, isFunctionalPartial,
   loadStatusChoices, loadVehicleComment, OPERATIONAL_VALUES, projectValues, saveCommissioningChanges,
-  loadWorkshopVehicleKeys, scopeWorkshopPopulation,
+  SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection, syncSharedFilters,
+  type SharedFilters, type SharedFilterField,
   validateProjectDraft, type CommentDraft, type SaveFailure, type StatusSource,
   type CommissioningDates, type CommissioningRow, type DateDraft,
   type DateField, type FilterOption, type PopulationFilters, type PopulationSource,
@@ -25,7 +26,8 @@ interface WidgetProps {
   statusSource?: StatusSource;
   todayReference?: string;
   hostError?: string;
-  onRetryHost?: () => void;
+  sharedFilters?: SharedFilters;
+  onSharedFilterChange?: (field: SharedFilterField, values: string[]) => void;
   onOpenVehicle?: (row: CommissioningRow) => void;
 }
 
@@ -42,11 +44,16 @@ function FilterMenu({ label, allLabel = `All ${label.toLowerCase()}`, options, s
   appearance?: (value: string) => string;
 }) {
   const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
   const values = useMemo(() => {
     const available = new Map<string, number | undefined>(options.map(option => [option.value, option.count]));
     for (const value of selected) if (!available.has(value)) available.set(value, countUnit ? 0 : undefined);
     return [...available].sort(([a], [b]) => a.localeCompare(b));
   }, [options, selected, countUnit]);
+  const matches = values.filter(([value]) => (value || "Not specified").toLowerCase().includes(query.trim().toLowerCase()));
+  // Identity fields can have thousands of values. Keep selections visible and search the rest.
+  const shown = [...matches.filter(([value]) => selected.includes(value)),
+    ...matches.filter(([value]) => !selected.includes(value)).slice(0, 100)];
   return (
     <div className="filter-field">
       <span className="field-label">{label}</span>
@@ -57,8 +64,11 @@ function FilterMenu({ label, allLabel = `All ${label.toLowerCase()}`, options, s
         </summary>
         {open && <div className="filter-options" role="group" aria-label={label}>
           <button type="button" className="text-button" disabled={!selected.length} onClick={() => onChange([])}>Clear selection</button>
+          {values.length > 15 && <span className="search-control"><input type="search" aria-label={`Search ${label} options`}
+            placeholder="Search options…" value={query} onChange={event => setQuery(event.target.value)} /></span>}
           {!values.length && <p>{loading ? "Loading choices…" : "No values available"}</p>}
-          {values.map(([value, count]) => (
+          {values.length > 0 && !matches.length && <p>No matching options</p>}
+          {shown.map(([value, count]) => (
             <label key={value}>
               <input type="checkbox" checked={selected.includes(value)} onChange={event => {
                 onChange(event.target.checked ? [...selected, value] : selected.filter(item => item !== value));
@@ -68,6 +78,7 @@ function FilterMenu({ label, allLabel = `All ${label.toLowerCase()}`, options, s
               {countUnit && count !== undefined && <span className="filter-option-count" aria-label={`${count} ${countUnit}`} title={`${count} ${countUnit}`}>{count.toLocaleString()}</span>}
             </label>
           ))}
+          {shown.length < matches.length && <p>Search to find more options. Showing {shown.length} of {matches.length}.</p>}
           {countUnit && <p>Counts show {countUnit} in the selected projects.</p>}
         </div>}
       </details>
@@ -383,7 +394,7 @@ interface PageState {
   error: string;
 }
 
-export function CommissioningWidget({ source, vehicleSource, statusSource, todayReference, hostError, onRetryHost, onOpenVehicle }: WidgetProps) {
+export function CommissioningWidget({ source, vehicleSource, statusSource, todayReference, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle }: WidgetProps) {
   const [drafts, setDrafts] = useState(new Map<string, DateDraft>());
   const [commentDrafts, setCommentDrafts] = useState(new Map<string, CommentDraft>());
   const [editorRow, setEditorRow] = useState<CommissioningRow>();
@@ -401,7 +412,30 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
   const savingLock = useRef(false);
   const [saveProgress, setSaveProgress] = useState({ completed: 0, total: 0 });
   const [saveFeedback, setSaveFeedback] = useState<{ message: string; failed: SaveFailure[] }>();
-  const [filters, setFilters] = useState({ ...EMPTY_FILTERS });
+  const [filters, commitFilters] = useState(() => syncSharedFilters({ ...EMPTY_FILTERS }, {}, sharedFilters ?? {}));
+  const filtersRef = useRef(filters);
+  filtersRef.current = filters;
+  const incomingKey = JSON.stringify(sharedFilters ?? {});
+  const lastIncoming = useRef<SharedFilters>(sharedFilters ?? {});
+  useEffect(() => {
+    const incoming = JSON.parse(incomingKey) as SharedFilters;
+    const previous = lastIncoming.current;
+    lastIncoming.current = incoming;
+    // Host updates hydrate the same controls, without emitting an echo event.
+    commitFilters(current => syncSharedFilters(current, previous, incoming));
+  }, [incomingKey]);
+
+  function setFilters(update: PopulationFilters | ((previous: PopulationFilters) => PopulationFilters)) {
+    const previous = filtersRef.current;
+    const next = typeof update === "function" ? update(previous) : update;
+    filtersRef.current = next;
+    commitFilters(next);
+    // Emit only changed selections; unrelated shared variables are left alone.
+    for (const field of SHARED_FILTER_FIELDS) {
+      const values = sharedFilterValues(next, field);
+      if (!sameSelection(sharedFilterValues(previous, field), values)) onSharedFilterChange?.(field, values);
+    }
+  }
   const [request, setRequest] = useState<PageRequest>(() => ({ source, filters, cursors: [undefined], index: 0 }));
   const [pageState, setPageState] = useState<PageState>({ phase: "waiting", rows: [], error: "" });
   const [optionsState, setOptionsState] = useState<{
@@ -642,7 +676,6 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
     : !loading && !failure && Boolean(pageState.nextPageToken);
 
   function reloadResults() {
-    if (hostError) onRetryHost?.();
     setRequest(previous => ({ ...previous, cursors: [undefined], index: 0 }));
   }
 
@@ -769,18 +802,18 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
           <FilterMenu label="Current project status" allLabel="All statuses" appearance={statusAppearance} countUnit={options ? "project follow-ups" : undefined} options={options?.statuses ?? NO_OPTIONS} selected={filters.statuses} loading={!options && !optionsError}
             onChange={statuses => { setFilters(previous => ({ ...previous, statuses })); setReviewingDrafts(false); }} />
           <div className="filter-field characteristics-trigger">
-            <span className="field-label">Vehicle characteristics</span>
+            <span className="field-label">Vehicle filters</span>
             <button type="button" ref={characteristicButton} aria-expanded={characteristicsOpen} aria-controls={characteristicPanelId} className={characteristicCount ? "has-selection" : undefined}
               onClick={() => setCharacteristicsOpen(value => !value)}>
-              <span>{characteristicCount ? `${characteristicCount} selected values` : "All characteristics"}</span><span className="chevron" aria-hidden="true" />
+              <span>{characteristicCount ? `${characteristicCount} selected values` : "IDs and characteristics"}</span><span className="chevron" aria-hidden="true" />
             </button>
           </div>
           <button type="button" className="text-button reset-filters" disabled={!hasFilters} onClick={() => { setFilters({ ...EMPTY_FILTERS }); setReviewingDrafts(false); }}>Reset filters</button>
         </section>
 
-        {characteristicsOpen && <section id={characteristicPanelId} className="characteristics-panel" aria-label="Vehicle characteristics">
+        {characteristicsOpen && <section id={characteristicPanelId} className="characteristics-panel" aria-label="Vehicle filters">
           <div className="characteristics-heading">
-            <div><h2>Vehicle characteristics</h2><p>Choose any values within a field. Different fields must all match.</p></div>
+            <div><h2>Vehicle filters</h2><p>Choose any values within a field. Different fields must all match. Selections are shared with Vehicle Management.</p></div>
             <div className="characteristics-actions"><button type="button" className="text-button" onClick={refreshCharacteristics} disabled={characteristicsLoading}>Refresh choices</button>
               <button type="button" className="outline-button" onClick={closeCharacteristics}>Done</button></div>
           </div>
@@ -807,7 +840,7 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
             </span>
             <button type="button" className="text-button" disabled={!characteristicCount} onClick={() => {
               setFilters(previous => ({ ...previous, characteristics: {} })); setReviewingDrafts(false);
-            }}>Reset characteristics</button>
+            }}>Reset vehicle filters</button>
           </div>
         </section>}
 
@@ -1051,39 +1084,40 @@ const useWidgetContext = useFoundryWidgetContext.withTypes<typeof MainConfig>();
 function ConnectedCommissioning() {
   const { parameters, emitEvent } = useWidgetContext();
   const population = parameters.values.population?.objectSet;
-  const homePopulation = parameters.values.filteredVehicles;
-  const homeVehicles = homePopulation?.objectSet;
   const ready = parameters.state === "loaded" || parameters.state === "reloading";
   const vehicleSource = useMemo(() => client(VmVehicleManagementMain), []);
   const statusSource = useMemo(() => client(HiddenVehicleManagementDropdownMapping), []);
   const associationSource = useMemo(() => client(VehicleManagementByProjectTable1), []);
-  const [homeRetry, setHomeRetry] = useState(0);
-  const [homeState, setHomeState] = useState<{
-    source?: VehicleSource; keys?: string[]; error?: string;
-  }>({});
+  const source = ready ? population ?? associationSource : undefined;
+  const values = parameters.values;
+  const sharedFilters: SharedFilters | undefined = ready ? {
+    projects: values.selectedProjects, statuses: values.selectedStatuses,
+    vehicleId: values.selectedVehicleIds, contremarque: values.selectedContremarques, vin: values.selectedVins,
+    step: values.selectedSteps, drivetrain: values.selectedDrivetrains, energy: values.selectedEnergies,
+    silh: values.selectedSilhs, usageType: values.selectedUsageTypes, powertrain: values.selectedPowertrains,
+    aee: values.selectedAees, program: values.selectedPrograms, plateform: values.selectedPlatforms,
+    regulation: values.selectedRegulations,
+  } : undefined;
 
-  useEffect(() => {
-    const controller = new AbortController();
-    if (!ready || !homeVehicles) return () => controller.abort();
-    setHomeState({ source: homeVehicles });
-    loadWorkshopVehicleKeys(homeVehicles, controller.signal).then(keys => {
-      if (!controller.signal.aborted) setHomeState({ source: homeVehicles, keys });
-    }).catch(error => {
-      if (!controller.signal.aborted) setHomeState({ source: homeVehicles,
-        error: `Home filters could not be loaded. ${error instanceof Error ? error.message : "Vehicle query failed."}` });
-    });
-    return () => controller.abort();
-  }, [homeVehicles, ready, homeRetry]);
-
-  const projectsKey = JSON.stringify(parameters.values.selectedProjects ?? []);
-  const statusesKey = JSON.stringify(parameters.values.selectedStatuses ?? []);
-  const source = useMemo(() => {
-    if (!ready) return undefined;
-    if (homePopulation && (!homeVehicles || homeState.source !== homeVehicles || !homeState.keys)) return undefined;
-    return scopeWorkshopPopulation(population ?? associationSource,
-      homePopulation ? homeState.keys : undefined,
-      JSON.parse(projectsKey) as string[], JSON.parse(statusesKey) as string[]);
-  }, [population, associationSource, ready, homePopulation, homeVehicles, homeState, projectsKey, statusesKey]);
+  function updateSharedFilter(field: SharedFilterField, selected: string[]) {
+    switch (field) {
+      case "projects": emitEvent("projectsChanged", { parameterUpdates: { selectedProjects: selected } }); break;
+      case "statuses": emitEvent("statusesChanged", { parameterUpdates: { selectedStatuses: selected } }); break;
+      case "vehicleId": emitEvent("vehicleIdsChanged", { parameterUpdates: { selectedVehicleIds: selected } }); break;
+      case "contremarque": emitEvent("contremarquesChanged", { parameterUpdates: { selectedContremarques: selected } }); break;
+      case "vin": emitEvent("vinsChanged", { parameterUpdates: { selectedVins: selected } }); break;
+      case "step": emitEvent("stepsChanged", { parameterUpdates: { selectedSteps: selected } }); break;
+      case "drivetrain": emitEvent("drivetrainsChanged", { parameterUpdates: { selectedDrivetrains: selected } }); break;
+      case "energy": emitEvent("energiesChanged", { parameterUpdates: { selectedEnergies: selected } }); break;
+      case "silh": emitEvent("silhsChanged", { parameterUpdates: { selectedSilhs: selected } }); break;
+      case "usageType": emitEvent("usageTypesChanged", { parameterUpdates: { selectedUsageTypes: selected } }); break;
+      case "powertrain": emitEvent("powertrainsChanged", { parameterUpdates: { selectedPowertrains: selected } }); break;
+      case "aee": emitEvent("aeesChanged", { parameterUpdates: { selectedAees: selected } }); break;
+      case "program": emitEvent("programsChanged", { parameterUpdates: { selectedPrograms: selected } }); break;
+      case "plateform": emitEvent("platformsChanged", { parameterUpdates: { selectedPlatforms: selected } }); break;
+      case "regulation": emitEvent("regulationsChanged", { parameterUpdates: { selectedRegulations: selected } }); break;
+    }
+  }
 
   return (
     <CommissioningWidget
@@ -1091,9 +1125,9 @@ function ConnectedCommissioning() {
       vehicleSource={vehicleSource}
       statusSource={statusSource}
       todayReference={parameters.values.today}
-      hostError={parameters.state === "failed" ? "Workshop parameters could not be loaded. Check the widget bindings."
-        : homeVehicles && homeState.source === homeVehicles ? homeState.error : undefined}
-      onRetryHost={() => setHomeRetry(value => value + 1)}
+      hostError={parameters.state === "failed" ? "Workshop parameters could not be loaded. Check the widget bindings." : undefined}
+      sharedFilters={sharedFilters}
+      onSharedFilterChange={updateSharedFilter}
       onOpenVehicle={row => emitEvent("openVehicleProject", {
         parameterUpdates: { selectedVehicleKey: row.vehicleKey, selectedProjectKey: row.key },
       })}

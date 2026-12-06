@@ -112,6 +112,8 @@ html, body, #root { margin: 0; height: 100%; }
 
 .filter-options, .rules-popover { position: absolute; z-index: 12; border: 1px solid var(--line); background: var(--paper); box-shadow: var(--popover-shadow); border-radius: 9px; }
 .filter-options { inset: calc(100% + 5px) 0 auto; max-height: 315px; overflow: auto; padding: 6px; }
+.filter-options .search-control { margin-block: 4px; }
+.filter-options input[type="search"] { width: 100%; min-height: 32px; padding: 5px 8px; border: 1px solid var(--control-line); border-radius: 5px; background: var(--control-surface); }
 .filter-options label { display: flex; align-items: flex-start; gap: 7px; padding: 7px 5px; border-radius: 4px; font-size: 13px; cursor: pointer; }
 .filter-options label:is(:hover, :focus-within) { background: var(--control-hover); }
 .commissioning-widget .filter-options input[type="checkbox"] { align-self: start; margin-top: 2px; }
