@@ -1,4 +1,4 @@
-import { VehicleManagementByProjectTable1 } from "@custom-widget/sdk";
+import { VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
 import { defineConfig } from "@osdk/widget.client";
 
 export default defineConfig({
@@ -7,6 +7,13 @@ export default defineConfig({
   description: "Commissioning dates and delivery assessment by vehicle and project",
   type: "workshop",
   parameters: {
+    filteredVehicles: {
+      displayName: "Home filtered vehicle population",
+      type: "objectSet",
+      allowedType: VmVehicleManagementMain,
+    },
+    selectedProjects: { displayName: "Home selected projects", type: "array", subType: "string" },
+    selectedStatuses: { displayName: "Home selected statuses", type: "array", subType: "string" },
     population: {
       displayName: "Vehicle-project population",
       type: "objectSet",

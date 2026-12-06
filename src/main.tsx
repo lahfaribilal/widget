@@ -11,6 +11,7 @@ import {
   CHARACTERISTIC_FIELDS, CHARACTERISTIC_LABELS, createCharacteristicOptionsLoader, type CharacteristicOptions,
   buildSaveOperations, changedProjectFields, editCommentDraft, editStatusDraft, isFunctionalPartial,
   loadStatusChoices, loadVehicleComment, OPERATIONAL_VALUES, projectValues, saveCommissioningChanges,
+  loadWorkshopVehicleKeys, scopeWorkshopPopulation,
   validateProjectDraft, type CommentDraft, type SaveFailure, type StatusSource,
   type CommissioningDates, type CommissioningRow, type DateDraft,
   type DateField, type FilterOption, type PopulationFilters, type PopulationSource,
@@ -24,6 +25,7 @@ interface WidgetProps {
   statusSource?: StatusSource;
   todayReference?: string;
   hostError?: string;
+  onRetryHost?: () => void;
   onOpenVehicle?: (row: CommissioningRow) => void;
 }
 
@@ -381,7 +383,7 @@ interface PageState {
   error: string;
 }
 
-export function CommissioningWidget({ source, vehicleSource, statusSource, todayReference, hostError, onOpenVehicle }: WidgetProps) {
+export function CommissioningWidget({ source, vehicleSource, statusSource, todayReference, hostError, onRetryHost, onOpenVehicle }: WidgetProps) {
   const [drafts, setDrafts] = useState(new Map<string, DateDraft>());
   const [commentDrafts, setCommentDrafts] = useState(new Map<string, CommentDraft>());
   const [editorRow, setEditorRow] = useState<CommissioningRow>();
@@ -640,6 +642,7 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
     : !loading && !failure && Boolean(pageState.nextPageToken);
 
   function reloadResults() {
+    if (hostError) onRetryHost?.();
     setRequest(previous => ({ ...previous, cursors: [undefined], index: 0 }));
   }
 
@@ -1048,13 +1051,39 @@ const useWidgetContext = useFoundryWidgetContext.withTypes<typeof MainConfig>();
 function ConnectedCommissioning() {
   const { parameters, emitEvent } = useWidgetContext();
   const population = parameters.values.population?.objectSet;
+  const homePopulation = parameters.values.filteredVehicles;
+  const homeVehicles = homePopulation?.objectSet;
   const ready = parameters.state === "loaded" || parameters.state === "reloading";
   const vehicleSource = useMemo(() => client(VmVehicleManagementMain), []);
   const statusSource = useMemo(() => client(HiddenVehicleManagementDropdownMapping), []);
+  const associationSource = useMemo(() => client(VehicleManagementByProjectTable1), []);
+  const [homeRetry, setHomeRetry] = useState(0);
+  const [homeState, setHomeState] = useState<{
+    source?: VehicleSource; keys?: string[]; error?: string;
+  }>({});
+
+  useEffect(() => {
+    const controller = new AbortController();
+    if (!ready || !homeVehicles) return () => controller.abort();
+    setHomeState({ source: homeVehicles });
+    loadWorkshopVehicleKeys(homeVehicles, controller.signal).then(keys => {
+      if (!controller.signal.aborted) setHomeState({ source: homeVehicles, keys });
+    }).catch(error => {
+      if (!controller.signal.aborted) setHomeState({ source: homeVehicles,
+        error: `Home filters could not be loaded. ${error instanceof Error ? error.message : "Vehicle query failed."}` });
+    });
+    return () => controller.abort();
+  }, [homeVehicles, ready, homeRetry]);
+
+  const projectsKey = JSON.stringify(parameters.values.selectedProjects ?? []);
+  const statusesKey = JSON.stringify(parameters.values.selectedStatuses ?? []);
   const source = useMemo(() => {
     if (!ready) return undefined;
-    return population ?? client(VehicleManagementByProjectTable1);
-  }, [population, ready]);
+    if (homePopulation && (!homeVehicles || homeState.source !== homeVehicles || !homeState.keys)) return undefined;
+    return scopeWorkshopPopulation(population ?? associationSource,
+      homePopulation ? homeState.keys : undefined,
+      JSON.parse(projectsKey) as string[], JSON.parse(statusesKey) as string[]);
+  }, [population, associationSource, ready, homePopulation, homeVehicles, homeState, projectsKey, statusesKey]);
 
   return (
     <CommissioningWidget
@@ -1062,7 +1091,9 @@ function ConnectedCommissioning() {
       vehicleSource={vehicleSource}
       statusSource={statusSource}
       todayReference={parameters.values.today}
-      hostError={parameters.state === "failed" ? "Workshop parameters could not be loaded. Check the widget bindings." : undefined}
+      hostError={parameters.state === "failed" ? "Workshop parameters could not be loaded. Check the widget bindings."
+        : homeVehicles && homeState.source === homeVehicles ? homeState.error : undefined}
+      onRetryHost={() => setHomeRetry(value => value + 1)}
       onOpenVehicle={row => emitEvent("openVehicleProject", {
         parameterUpdates: { selectedVehicleKey: row.vehicleKey, selectedProjectKey: row.key },
       })}

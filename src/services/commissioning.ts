@@ -341,6 +341,42 @@ export function buildPopulationFilter(filters: PopulationFilters, vehicleKeys: r
   return conditions.length ? { $and: conditions } : undefined;
 }
 
+/** Read only identities from the home population, once per host population change. */
+export async function loadWorkshopVehicleKeys(vehicles: VehicleSource, signal: AbortSignal): Promise<string[]> {
+  const keys = new Set<string>();
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    signal.throwIfAborted();
+    const page = await vehicles.fetchPage({
+      $select: ["title"], $pageSize: CHOICE_PAGE_SIZE, $nextPageToken: cursor, $snapshot: true,
+    });
+    signal.throwIfAborted();
+    for (const vehicle of page.data) if (vehicle.title) keys.add(vehicle.title);
+    cursor = page.nextPageToken;
+    if (cursor && seenCursors.has(cursor)) throw new Error("Home vehicle population returned a repeated page token. Reload the widget.");
+    if (cursor) seenCursors.add(cursor);
+  } while (cursor);
+  return [...keys];
+}
+
+/** Inherited constraints apply before local filters, facets, counts and pagination. */
+export function scopeWorkshopPopulation(
+  source: PopulationSource, vehicleKeys: readonly string[] | undefined,
+  projects: string[] = [], statuses: string[] = [],
+): PopulationSource {
+  const conditions: PopulationCondition[] = [];
+  const selection = buildPopulationFilter({ ...EMPTY_FILTERS, projects, statuses });
+  if (selection) conditions.push(selection);
+  if (vehicleKeys !== undefined) {
+    // An empty bound population must never fall back to all associations.
+    conditions.push(vehicleKeys.length
+      ? { $or: [...new Set(vehicleKeys)].map(key => ({ pkLink: { $eq: key } })) }
+      : { $and: [{ pkLink: { $eq: "" } }, { pkLink: { $eq: "no-matching-vehicle" } }] });
+  }
+  return conditions.length ? source.where({ $and: conditions }) : source;
+}
+
 /** Search business fields across all vehicles, then match their titles to association pkLink values. */
 export async function searchVehicleKeys(source: VehicleSource, search: string, signal: AbortSignal): Promise<string[]> {
   signal.throwIfAborted();

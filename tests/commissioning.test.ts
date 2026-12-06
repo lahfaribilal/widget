@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import {
   EMPTY_FILTERS, PAGE_SIZE, PROJECT_FIELDS, assessCommissioning, dayNumber, daysBetween, editDateDraft,
   buildPopulationFilter, loadPopulationPage, loadPopulationOptions, loadPopulationCounts, normalizeProjectPage, populationFilterKey, validateDates,
+  loadWorkshopVehicleKeys, scopeWorkshopPopulation,
   loadVehiclesForPage, searchVehicleKeys, VEHICLE_FIELDS, IDENTIFIER_LABELS, vehicleIdentifierText,
   type VehicleRecord, type VehicleSource,
   CHARACTERISTIC_FIELDS, buildCharacteristicFilter, loadCharacteristicOptions,
@@ -139,7 +140,7 @@ function matches(record: ProjectRecord, condition?: PopulationCondition): boolea
 
 function mockSource(records: ProjectRecord[], calls: QueryCall[], condition?: PopulationCondition): PopulationSource {
   return {
-    where(next: PopulationCondition) { return mockSource(records, calls, next); },
+    where(next: PopulationCondition) { return mockSource(records, calls, condition ? { $and: [condition, next] } : next); },
     async fetchPage(options: MockOptions) {
       calls.push({ kind: "page", options, condition });
       const matching = records.filter(record => matches(record, condition));
@@ -176,6 +177,70 @@ function population(): ProjectRecord[] {
 }
 
 const signal = () => new AbortController().signal;
+
+test("home project and status selections must match the same eligible association", async () => {
+  const source = mockSource([
+    { $primaryKey: "v1-A", pkLink: "v1", projectConecned: "A", status: "Flying Test" },
+    { $primaryKey: "v1-B", pkLink: "v1", projectConecned: "B", status: "Customer Usage" },
+    { $primaryKey: "v2-A", pkLink: "v2", projectConecned: "A", status: "Customer Usage" },
+    { $primaryKey: "outside-A", pkLink: "outside", projectConecned: "A", status: "Customer Usage" },
+  ], []);
+  const scoped = scopeWorkshopPopulation(source, ["v1", "v2"], ["A"], ["Customer Usage"]);
+  assert.deepEqual((await loadPopulationPage(scoped, EMPTY_FILTERS, undefined, signal())).rows.map(item => item.key), ["v2-A"]);
+  assert.deepEqual(await loadPopulationCounts(scoped, EMPTY_FILTERS, signal()), { associations: 1, vehicles: 1 });
+  const options = await loadPopulationOptions(scoped, signal());
+  assert.deepEqual(options.projects, [{ value: "A", count: 1 }]);
+  assert.deepEqual(options.statuses, [{ value: "Customer Usage", count: 1 }]);
+  // Local filters intersect the inherited scope; resetting them cannot widen it.
+  assert.equal((await loadPopulationPage(scoped, { ...EMPTY_FILTERS, projects: ["B"] }, undefined, signal())).rows.length, 0);
+  assert.equal((await loadPopulationPage(scoped, EMPTY_FILTERS, undefined, signal())).rows.length, 1);
+});
+
+test("an empty bound home population stays empty while absent bindings preserve standalone use", async () => {
+  const source = mockSource(population(), []);
+  const scoped = scopeWorkshopPopulation(source, [], [], []);
+  assert.equal((await loadPopulationPage(scoped, EMPTY_FILTERS, undefined, signal())).rows.length, 0);
+  assert.deepEqual(await loadPopulationCounts(scoped, EMPTY_FILTERS, signal()), { associations: 0, vehicles: 0 });
+  assert.deepEqual((await loadPopulationOptions(scoped, signal())).projects, []);
+  assert.equal(scopeWorkshopPopulation(source, undefined), source);
+});
+
+test("home scope keeps association pagination and multiple project/status selections", async () => {
+  const source = mockSource(population(), []);
+  const keys = Array.from({ length: 30 }, (_, index) => `vehicle-${index}`);
+  const scoped = scopeWorkshopPopulation(source, keys, ["A", "B"], ["Customer Usage", "Blocking Point"]);
+  const first = await loadPopulationPage(scoped, EMPTY_FILTERS, undefined, signal());
+  const second = await loadPopulationPage(scoped, EMPTY_FILTERS, first.nextPageToken, signal());
+  assert.equal(first.rows.length, PAGE_SIZE);
+  assert.equal(second.rows.length, 10);
+  assert.equal(second.nextPageToken, undefined);
+  assert.deepEqual(await loadPopulationCounts(scoped, EMPTY_FILTERS, signal()), { associations: 60, vehicles: 30 });
+});
+
+test("home population reads only keys, follows all pages, deduplicates and propagates failures", async () => {
+  const calls: MockOptions[] = [];
+  const vehicles = { async fetchPage(options: MockOptions) {
+    calls.push(options);
+    return options.$nextPageToken
+      ? { data: [{ title: "v1" }, { title: "v2" }] }
+      : { data: [{ title: "v1" }], nextPageToken: "next" };
+  } } as unknown as VehicleSource;
+  assert.deepEqual(await loadWorkshopVehicleKeys(vehicles, signal()), ["v1", "v2"]);
+  assert.equal(calls.length, 2);
+  for (const call of calls) {
+    assert.deepEqual(call.$select, ["title"]);
+    assert.equal(call.$snapshot, true);
+    assert.equal(call.$pageSize, CHOICE_PAGE_SIZE);
+  }
+  const repeating = { async fetchPage() { return { data: [], nextPageToken: "same" }; } } as unknown as VehicleSource;
+  await assert.rejects(loadWorkshopVehicleKeys(repeating, signal()), /repeated page token/);
+  const denied = { async fetchPage() { throw new Error("Access denied"); } } as unknown as VehicleSource;
+  await assert.rejects(loadWorkshopVehicleKeys(denied, signal()), /Access denied/);
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(loadWorkshopVehicleKeys(vehicles, controller.signal), /abort/i);
+  assert.equal(calls.length, 2);
+});
 
 test("status and date drafts combine, preserve independent edits, and disappear only after full reversion", () => {
   const base = row("p");
