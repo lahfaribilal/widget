@@ -27,6 +27,10 @@ interface WidgetProps {
   todayReference?: string;
   hostError?: string;
   sharedFilters?: SharedFilters;
+  vehicleIdentifierReference?: string;
+  unfinishedOnlyReference?: boolean;
+  onVehicleIdentifierChange?: (value: VehicleIdentifier) => void;
+  onUnfinishedOnlyChange?: (value: boolean) => void;
   onSharedFilterChange?: (field: SharedFilterField, values: string[]) => void;
   onOpenVehicle?: (row: CommissioningRow) => void;
 }
@@ -396,7 +400,12 @@ interface PageState {
   error: string;
 }
 
-export function CommissioningWidget({ source, vehicleSource, statusSource, todayReference, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle }: WidgetProps) {
+function normalizeVehicleIdentifier(value?: string): VehicleIdentifier {
+  return value && Object.prototype.hasOwnProperty.call(IDENTIFIER_LABELS, value) ? value as VehicleIdentifier : "title_";
+}
+
+export function CommissioningWidget({ source, vehicleSource, statusSource, todayReference, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle,
+  vehicleIdentifierReference, unfinishedOnlyReference, onVehicleIdentifierChange, onUnfinishedOnlyChange }: WidgetProps) {
   const [drafts, setDrafts] = useState(new Map<string, DateDraft>());
   const [commentDrafts, setCommentDrafts] = useState(new Map<string, CommentDraft>());
   const [editorRow, setEditorRow] = useState<CommissioningRow>();
@@ -414,7 +423,7 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
   const savingLock = useRef(false);
   const [saveProgress, setSaveProgress] = useState({ completed: 0, total: 0 });
   const [saveFeedback, setSaveFeedback] = useState<{ message: string; failed: SaveFailure[] }>();
-  const [filters, commitFilters] = useState(() => syncSharedFilters({ ...EMPTY_FILTERS }, {}, sharedFilters ?? {}));
+  const [filters, commitFilters] = useState(() => syncSharedFilters({ ...EMPTY_FILTERS, unfinishedOnly: unfinishedOnlyReference ?? false }, {}, sharedFilters ?? {}));
   const filtersRef = useRef(filters);
   filtersRef.current = filters;
   const incomingKey = JSON.stringify(sharedFilters ?? {});
@@ -437,6 +446,7 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
       const values = sharedFilterValues(next, field);
       if (!sameSelection(sharedFilterValues(previous, field), values)) onSharedFilterChange?.(field, values);
     }
+    if (previous.unfinishedOnly !== next.unfinishedOnly) onUnfinishedOnlyChange?.(next.unfinishedOnly);
   }
   const [request, setRequest] = useState<PageRequest>(() => ({ source, filters, cursors: [undefined], index: 0 }));
   const [pageState, setPageState] = useState<PageState>({ phase: "waiting", rows: [], error: "" });
@@ -460,7 +470,19 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
   const characteristicPanelId = useId();
   const characteristicButton = useRef<HTMLButtonElement>(null);
   const projectsKey = JSON.stringify([...filters.projects].sort());
-  const [identifier, setIdentifier] = useState<VehicleIdentifier>("title_");
+  const [identifier, commitIdentifier] = useState<VehicleIdentifier>(() => normalizeVehicleIdentifier(vehicleIdentifierReference));
+  // Host restoration changes view preferences only; it does not emit events or touch drafts.
+  useEffect(() => {
+    commitIdentifier(normalizeVehicleIdentifier(vehicleIdentifierReference));
+  }, [vehicleIdentifierReference]);
+  useEffect(() => {
+    commitFilters(current => ({ ...current, unfinishedOnly: unfinishedOnlyReference ?? false }));
+  }, [unfinishedOnlyReference]);
+  function setIdentifier(value: VehicleIdentifier) {
+    if (value === identifier) return;
+    commitIdentifier(value);
+    onVehicleIdentifierChange?.(value);
+  }
   const [expanded, setExpanded] = useState(new Set<string>());
   const [reviewingDrafts, setReviewingDrafts] = useState(false);
   const [draftPage, setDraftPage] = useState(0);
@@ -1130,6 +1152,10 @@ function ConnectedCommissioning() {
       hostError={parameters.state === "failed" ? "Workshop parameters could not be loaded. Check the widget bindings." : undefined}
       sharedFilters={sharedFilters}
       onSharedFilterChange={updateSharedFilter}
+      vehicleIdentifierReference={values.vehicleIdentifier}
+      unfinishedOnlyReference={values.unfinishedOnly}
+      onVehicleIdentifierChange={value => emitEvent("vehicleIdentifierChanged", { parameterUpdates: { vehicleIdentifier: value } })}
+      onUnfinishedOnlyChange={value => emitEvent("unfinishedOnlyChanged", { parameterUpdates: { unfinishedOnly: value } })}
       onOpenVehicle={row => emitEvent("openVehicleProject", {
         parameterUpdates: {
           selectedVehicleKey: row.vehicleKey, selectedProjectKey: row.key,

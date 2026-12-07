@@ -227,16 +227,67 @@ test("widget selection handlers emit only changed fields, and clearing sends emp
   const initial = syncSharedFilters(EMPTY_FILTERS, {}, { step: ["X0"], energy: ["BEV"] });
   const current = { current: initial };
   const events: Array<{ field: string; values: string[] }> = [];
-  const update = new Function("filtersRef", "commitFilters", "onSharedFilterChange", "SHARED_FILTER_FIELDS", "sharedFilterValues", "sameSelection",
+  const unfinishedEvents: boolean[] = [];
+  const update = new Function("filtersRef", "commitFilters", "onSharedFilterChange", "SHARED_FILTER_FIELDS", "sharedFilterValues", "sameSelection", "onUnfinishedOnlyChange",
     stripTypeScriptTypes(handler) + "\nreturn setFilters;")(current, () => {}, (field: string, values: string[]) => events.push({ field, values }),
-      SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection);
+      SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection, (value: boolean) => unfinishedEvents.push(value));
   update((previous: typeof initial) => ({ ...previous, characteristics: { ...previous.characteristics, step: ["X2"] } }));
   assert.deepEqual(events, [{ field: "step", values: ["X2"] }]);
   assert.deepEqual(current.current.characteristics?.energy, ["BEV"]);
   update((previous: typeof initial) => ({ ...previous, search: "local", unfinishedOnly: true }));
   assert.equal(events.length, 1);
+  assert.deepEqual(unfinishedEvents, [true]);
   update(EMPTY_FILTERS);
   assert.deepEqual(events.slice(1), [{ field: "energy", values: [] }, { field: "step", values: [] }]);
+  assert.deepEqual(unfinishedEvents, [true, false]);
+});
+
+test("saved-view preferences hydrate without echoing and identifier changes emit independently", () => {
+  const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const normalizeSource = source.slice(source.indexOf("function normalizeVehicleIdentifier("), source.indexOf("export function CommissioningWidget("));
+  const normalize = new Function("IDENTIFIER_LABELS", stripTypeScriptTypes(normalizeSource) + "return normalizeVehicleIdentifier;")(IDENTIFIER_LABELS);
+  for (const value of Object.keys(IDENTIFIER_LABELS)) assert.equal(normalize(value), value);
+  for (const value of [undefined, "", "invalid", "toString"]) assert.equal(normalize(value), "title_");
+  const preferences = source.slice(source.indexOf("  const [identifier, commitIdentifier]"), source.indexOf("  const [expanded, setExpanded]"));
+  const effects: Array<() => void> = [];
+  const changes: string[] = [];
+  let selected = "";
+  let filters = { ...EMPTY_FILTERS, search: "keep search", projects: ["keep project"], unfinishedOnly: false };
+  const setIdentifier = new Function("useState", "useEffect", "normalizeVehicleIdentifier", "vehicleIdentifierReference", "unfinishedOnlyReference", "commitFilters", "onVehicleIdentifierChange",
+    stripTypeScriptTypes(preferences) + "return setIdentifier;")(
+      (initialize: () => string) => { selected = initialize(); return [selected, (value: string) => { selected = value; }]; },
+      (effect: () => void) => effects.push(effect), normalize, "vin", true,
+      (update: (value: typeof filters) => typeof filters) => { filters = update(filters); },
+      (value: string) => changes.push(value));
+  assert.equal(selected, "vin");
+  effects.forEach(effect => effect());
+  assert.equal(filters.unfinishedOnly, true);
+  assert.equal(filters.search, "keep search");
+  assert.deepEqual(filters.projects, ["keep project"]);
+  assert.deepEqual(changes, []);
+  setIdentifier("vin");
+  assert.deepEqual(changes, []);
+  setIdentifier("contremarque");
+  assert.equal(selected, "contremarque");
+  assert.deepEqual(changes, ["contremarque"]);
+});
+
+test("view preference events update their declared String and Boolean parameters", () => {
+  const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
+  const configSource = readFileSync(new URL("../src/main.config.ts", import.meta.url), "utf8")
+    .replace(/^import .*;\r?$/gm, "").replace("export default defineConfig(", "return defineConfig(");
+  const config = new Function("defineConfig", "VehicleManagementByProjectTable1", configSource)((value: unknown) => value, {});
+  for (const [prop, parameter, value, type] of [
+    ["onVehicleIdentifierChange", "vehicleIdentifier", "vin", "string"],
+    ["onUnfinishedOnlyChange", "unfinishedOnly", false, "boolean"],
+  ] as const) {
+    const callback = source.match(new RegExp(prop + "=\\{value => (.*)\\}"))![1];
+    const calls: Array<{ event: string; payload: { parameterUpdates: Record<string, unknown> } }> = [];
+    new Function("emitEvent", "value", callback)((event: string, payload: { parameterUpdates: Record<string, unknown> }) => calls.push({ event, payload }), value);
+    assert.deepEqual(config.events[calls[0].event].parameterUpdateIds, [parameter]);
+    assert.equal(config.parameters[parameter].type, type);
+    assert.deepEqual(calls[0].payload.parameterUpdates, { [parameter]: value });
+  }
 });
 
 test("each widget event updates the matching declared array parameter", () => {
