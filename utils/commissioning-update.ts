@@ -30,7 +30,7 @@ export class CommissioningFunctions {
     const DATE_FIELDS = ["comInTheory", "comOutTheory", "comInReal", "comOutReal"] as const;
     type DateField = typeof DATE_FIELDS[number];
     const EDITABLE_FIELDS: readonly string[] = ["status", "_Operationnal", "historic", ...DATE_FIELDS];
-    const PERCENTAGES = ["25%", "50%", "75%", "100%"];
+    const PERCENTAGES = ["25%", "50%", "75%"];
 
     function dateValue(value?: LocalDate): number | undefined {
       return value?.toJsDate().getTime();
@@ -81,7 +81,7 @@ export class CommissioningFunctions {
       // Preserve the mapping's exact stored value; accommodate the legacy case mismatch.
       if (nextStatus.toLowerCase() === "functional partial") {
         if (!nextOperational || !PERCENTAGES.includes(nextOperational)) {
-          throw new UserFacingError("Functional Partial requires 25%, 50%, 75%, or 100% Operational.");
+          throw new UserFacingError("Functional Partial requires 25%, 50%, or 75% Operational.");
         }
       } else {
         nextOperational = undefined;

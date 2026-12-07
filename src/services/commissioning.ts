@@ -125,7 +125,7 @@ export interface CommentDraft {
   value: string | null;
 }
 
-export const OPERATIONAL_VALUES = ["25%", "50%", "75%", "100%"] as const;
+export const OPERATIONAL_VALUES = ["25%", "50%", "75%"] as const;
 export const isFunctionalPartial = (status: string): boolean => status.toLowerCase() === "functional partial";
 
 export interface CommissioningUpdate {
@@ -710,7 +710,7 @@ export function validateProjectDraft(draft: DateDraft, today: string): DateError
   if (changed.includes("status") && !current.status.trim()) errors.status = "Select a project status.";
   if ((changed.includes("status") || changed.includes("_Operationnal")) && isFunctionalPartial(current.status)
     && !OPERATIONAL_VALUES.some(value => value === current.operational)) {
-    errors.operational = "Select 25%, 50%, 75%, or 100%.";
+    errors.operational = "Select 25%, 50%, or 75%.";
   }
   return errors;
 }

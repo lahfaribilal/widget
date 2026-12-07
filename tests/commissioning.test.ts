@@ -279,8 +279,10 @@ test("status and date drafts combine, preserve independent edits, and disappear 
   let drafts = editDateDraft(new Map(), base, "comInTheory", "2026-12-10");
   drafts = editStatusDraft(drafts, base, { status: "Functional Partial" });
   assert.equal(projectValues(drafts.get("p")!).dates.comInTheory, "2026-12-10");
-  assert.equal(validateProjectDraft(drafts.get("p")!, today).operational, "Select 25%, 50%, 75%, or 100%.");
+  assert.equal(validateProjectDraft(drafts.get("p")!, today).operational, "Select 25%, 50%, or 75%.");
   drafts = editStatusDraft(drafts, base, { operational: "100%" });
+  assert.equal(validateProjectDraft(drafts.get("p")!, today).operational, "Select 25%, 50%, or 75%.");
+  drafts = editStatusDraft(drafts, base, { operational: "75%" });
   assert.deepEqual(validateProjectDraft(drafts.get("p")!, today), {});
   drafts = editDateDraft(drafts, base, "comInTheory", null);
   assert.deepEqual(changedProjectFields(drafts.get("p")!), ["status", "_Operationnal"]);

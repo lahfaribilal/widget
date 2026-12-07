@@ -168,17 +168,17 @@ test("percentage-only edits update history and the timeline", async () => {
   assert.equal(f.created[1].operational, "75%");
 });
 
-test("100% is saved in association/history and cleared when leaving Functional Partial", async () => {
+test("75% is saved in association/history and cleared when leaving Functional Partial", async () => {
   const f = fixture();
-  await f.edit(["status", "_Operationnal"], { status: "Functional Partial", operational: "100%" });
-  assert.equal(f.project._Operationnal, "100%");
-  assert.equal(f.created[0].operational, "100%");
-  assert.equal(f.created[1].operational, "100%");
+  await f.edit(["status", "_Operationnal"], { status: "Functional Partial", operational: "75%" });
+  assert.equal(f.project._Operationnal, "75%");
+  assert.equal(f.created[0].operational, "75%");
+  assert.equal(f.created[1].operational, "75%");
   await f.edit(["status"], { status: "Customer Usage" });
   assert.equal(f.project._Operationnal, undefined);
   assert.equal(f.created[2].operational, undefined);
   assert.equal(f.created[3].operational, undefined);
-  assert.equal(f.created[0].operational, "100%");
+  assert.equal(f.created[0].operational, "75%");
 });
 
 test("combined edits are validated together and recorded in the same snapshots", async () => {
@@ -208,8 +208,9 @@ test("invalid inputs reject before any writes", async () => {
     [["status"], { status: "Invented status" }, /not allowed/],
     [["status"], { status: "Functional Partial" }, /25%/],
     [["status", "_Operationnal"], { status: "Functional Partial", operational: "25" }, /25%/],
-    [["status", "_Operationnal"], { status: "Functional Partial", operational: "100" }, /100%/],
-    [["status", "_Operationnal"], { status: "Functional Partial", operational: "125%" }, /100%/],
+    [["status", "_Operationnal"], { status: "Functional Partial", operational: "100" }, /75%/],
+    [["status", "_Operationnal"], { status: "Functional Partial", operational: "100%" }, /75%/],
+    [["status", "_Operationnal"], { status: "Functional Partial", operational: "125%" }, /75%/],
     [["comOutReal"], { comOutReal: date("2026-11-19") }, /on or after/],
     [["comOutReal"], { comOutReal: date("2026-12-04") }, /future/],
     [["comInTheory"], { comInTheory: date("2026-12-02") }, /on or after/],
