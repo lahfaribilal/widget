@@ -297,6 +297,7 @@ function VehicleDetailsDrawer({ row, draft, sharedCommentEdited, onClose, onOpen
   const values = draft ? projectValues(draft) : row;
   const changes = draft ? changedProjectFields(draft) : [];
   const hasChanges = changes.length > 0 || sharedCommentEdited;
+  const missingSoftwareContext = !values.project.trim() || !values.vin.trim();
 
   useEffect(() => {
     const element = dialog.current;
@@ -368,9 +369,10 @@ function VehicleDetailsDrawer({ row, draft, sharedCommentEdited, onClose, onOpen
           <section className="drawer-software" aria-labelledby={`${titleId}-software`}>
             <h3 id={`${titleId}-software`}>Software content</h3>
             <p>Continue to the existing Vehicle Project page to configure software content.</p>
-            <button type="button" className="outline-button" disabled={!onOpenVehicle}
+            <button type="button" className="outline-button" disabled={!onOpenVehicle || missingSoftwareContext}
               onClick={() => onOpenVehicle?.(values)}>Configure SW content<span aria-hidden="true">↗</span></button>
             {!onOpenVehicle && <small>Vehicle Project navigation is not connected.</small>}
+            {onOpenVehicle && missingSoftwareContext && <small>A project name and VIN are required to open software configuration.</small>}
           </section>
         </div>
         <footer className="vehicle-drawer-footer"><span>{hasChanges ? "Your changes remain unsaved." : "Your filters and table position are preserved."}</span><button type="button" className="primary-button" onClick={onClose}>Return to overview</button></footer>
@@ -1129,7 +1131,10 @@ function ConnectedCommissioning() {
       sharedFilters={sharedFilters}
       onSharedFilterChange={updateSharedFilter}
       onOpenVehicle={row => emitEvent("openVehicleProject", {
-        parameterUpdates: { selectedVehicleKey: row.vehicleKey, selectedProjectKey: row.key },
+        parameterUpdates: {
+          selectedVehicleKey: row.vehicleKey, selectedProjectKey: row.key,
+          selectedProjectName: row.project, selectedVin: row.vin,
+        },
       })}
     />
   );

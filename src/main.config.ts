@@ -30,6 +30,8 @@ export default defineConfig({
     today: { displayName: "Today reference (YYYY-MM-DD)", type: "string" },
     selectedVehicleKey: { displayName: "Selected vehicle key", type: "string" },
     selectedProjectKey: { displayName: "Selected vehicle-project key", type: "string" },
+    selectedProjectName: { displayName: "Software configuration project name", type: "string" },
+    selectedVin: { displayName: "Software configuration VIN", type: "string" },
   },
   events: {
     projectsChanged: { displayName: "Shared projects changed", parameterUpdateIds: ["selectedProjects"] },
@@ -49,7 +51,7 @@ export default defineConfig({
     regulationsChanged: { displayName: "Shared Regulations changed", parameterUpdateIds: ["selectedRegulations"] },
     openVehicleProject: {
       displayName: "Open Vehicle Project",
-      parameterUpdateIds: ["selectedVehicleKey", "selectedProjectKey"],
+      parameterUpdateIds: ["selectedVehicleKey", "selectedProjectKey", "selectedProjectName", "selectedVin"],
     },
   },
 });
