@@ -181,6 +181,8 @@ export function syncSharedFilters(current: PopulationFilters, previous: SharedFi
   for (const field of SHARED_FILTER_FIELDS) {
     if (sameSelection(previous[field], incoming[field])) continue;
     const values = [...new Set(incoming[field] ?? [])];
+    // Missing values are widget-local: Workshop's string-term bridge cannot represent them.
+    if (sharedFilterValues(result, field).includes("") && !values.includes("")) values.push("");
     if (sameSelection(sharedFilterValues(result, field), values)) continue;
     result = field === "projects" || field === "statuses"
       ? { ...result, [field]: values }

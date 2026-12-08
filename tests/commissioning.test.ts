@@ -242,6 +242,62 @@ test("widget selection handlers emit only changed fields, and clearing sends emp
   assert.deepEqual(unfinishedEvents, [true, false]);
 });
 
+test("missing selections survive named-value host updates for every shared field", () => {
+  for (const field of SHARED_FILTER_FIELDS) {
+    const local = syncSharedFilters(EMPTY_FILTERS, {}, { [field]: ["", "A"] });
+    const echoed = syncSharedFilters(local, {}, { [field]: ["A"] });
+    assert.equal(echoed, local);
+    const replaced = syncSharedFilters(echoed, { [field]: ["A"] }, { [field]: ["B"] });
+    assert.deepEqual(sharedFilterValues(replaced, field), ["B", ""]);
+    const cleared = syncSharedFilters(replaced, { [field]: ["B"] }, {});
+    assert.deepEqual(sharedFilterValues(cleared, field), [""]);
+    // A local reset or uncheck removes the missing selection, even on later host changes.
+    const reset = syncSharedFilters(EMPTY_FILTERS, {}, { [field]: ["C"] });
+    assert.deepEqual(sharedFilterValues(reset, field), ["C"]);
+  }
+});
+
+test("Not specified stays local while mixed selections, removals and reset emit named values", () => {
+  const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
+  const handler = source.slice(source.indexOf("  function setFilters("), source.indexOf("  const [request, setRequest]"));
+  const current = { current: EMPTY_FILTERS };
+  const events: Array<{ field: string; values: string[] }> = [];
+  const update = new Function("filtersRef", "commitFilters", "onSharedFilterChange", "SHARED_FILTER_FIELDS", "sharedFilterValues", "sameSelection", "onUnfinishedOnlyChange",
+    stripTypeScriptTypes(handler) + "\nreturn setFilters;")(current, () => {}, (field: string, values: string[]) => events.push({ field, values }),
+      SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection, undefined);
+  const select = (values: string[]) => update((previous: typeof EMPTY_FILTERS) => ({ ...previous, characteristics: { ...previous.characteristics, drivetrain: values } }));
+  select([""]);
+  assert.equal(events.length, 0);
+  select(["", "Automatic"]);
+  assert.deepEqual(events, [{ field: "drivetrain", values: ["Automatic"] }]);
+  current.current = syncSharedFilters(current.current, {}, { drivetrain: ["Automatic"] });
+  assert.deepEqual(current.current.characteristics?.drivetrain, ["", "Automatic"]);
+  select(["Automatic"]);
+  assert.equal(events.length, 1);
+  select(["", "Automatic"]);
+  select([""]);
+  assert.deepEqual(events.at(-1), { field: "drivetrain", values: [] });
+  assert.deepEqual(current.current.characteristics?.drivetrain, [""]);
+  update(EMPTY_FILTERS);
+  assert.deepEqual(current.current.characteristics, {});
+  assert.equal(events.length, 2);
+});
+
+test("local missing drivetrain remains ORed with named values in rows and counts after host echoes", async () => {
+  const projects = mockSource(["null", "empty", "automatic", "manual"].map(key => ({ $primaryKey: key, pkLink: key })), []);
+  const vehicles = searchableVehicles([
+    { title: "null", drivetrain: null }, { title: "empty", drivetrain: "" },
+    { title: "automatic", drivetrain: "Automatic" }, { title: "manual", drivetrain: "Manual" },
+  ], []);
+  const local = { ...EMPTY_FILTERS, characteristics: { drivetrain: ["", "Automatic"] } };
+  const filters = syncSharedFilters(local, {}, { drivetrain: ["Automatic"] });
+  assert.deepEqual((await loadPopulationPage(projects, filters, undefined, signal(), vehicles)).rows.map(item => item.key).sort(), ["automatic", "empty", "null"]);
+  assert.deepEqual(await loadPopulationCounts(projects, filters, signal(), vehicles), { associations: 3, vehicles: 3 });
+  const missingOnly = syncSharedFilters(filters, { drivetrain: ["Automatic"] }, {});
+  assert.deepEqual(await loadPopulationCounts(projects, missingOnly, signal(), vehicles), { associations: 2, vehicles: 2 });
+  assert.deepEqual(await loadPopulationCounts(projects, EMPTY_FILTERS, signal(), vehicles), { associations: 4, vehicles: 4 });
+});
+
 test("saved-view preferences hydrate without echoing and identifier changes emit independently", () => {
   const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const normalizeSource = source.slice(source.indexOf("function normalizeVehicleIdentifier("), source.indexOf("export function CommissioningWidget("));

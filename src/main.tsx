@@ -84,6 +84,7 @@ function FilterMenu({ label, allLabel = `All ${label.toLowerCase()}`, options, s
           ))}
           {shown.length < matches.length && <p>Search to find more options. Showing {shown.length} of {matches.length}.</p>}
           {countUnit && <p>Counts show {countUnit} in the selected projects.</p>}
+          {selected.includes("") && <p>“Not specified” applies only to Commissioning.</p>}
         </div>}
       </details>
     </div>
@@ -443,8 +444,10 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
     commitFilters(next);
     // Emit only changed selections; unrelated shared variables are left alone.
     for (const field of SHARED_FILTER_FIELDS) {
-      const values = sharedFilterValues(next, field);
-      if (!sameSelection(sharedFilterValues(previous, field), values)) onSharedFilterChange?.(field, values);
+      // Only named values can round-trip through Workshop; keep Not specified local.
+      const values = sharedFilterValues(next, field).filter(value => value !== "");
+      const previousValues = sharedFilterValues(previous, field).filter(value => value !== "");
+      if (!sameSelection(previousValues, values)) onSharedFilterChange?.(field, values);
     }
     if (previous.unfinishedOnly !== next.unfinishedOnly) onUnfinishedOnlyChange?.(next.unfinishedOnly);
   }
