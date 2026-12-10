@@ -608,25 +608,75 @@ export function createCharacteristicOptionsLoader(now: () => number = Date.now) 
   };
 }
 
-/** Fetch one requested page. Subsequent pages require explicit navigation. */
+interface StatusPageCursor {
+  version: 1;
+  filterKey: string;
+  buckets: Array<Array<string | null>>;
+  index: number;
+  token?: string;
+}
+
+/** Carry the small status plan, not records, across explicit page navigation. */
+async function statusPageCursor(population: PopulationSource, filters: PopulationFilters, cursor: string | undefined,
+  signal: AbortSignal): Promise<StatusPageCursor> {
+  const filterKey = populationFilterKey(filters);
+  if (cursor) {
+    const state = JSON.parse(cursor) as StatusPageCursor;
+    if (state.version !== 1 || state.filterKey !== filterKey || !Array.isArray(state.buckets)
+      || !Number.isInteger(state.index) || state.index < 0 || state.index >= state.buckets.length) {
+      throw new Error("Population page no longer matches the filters. Reload the results.");
+    }
+    return state;
+  }
+  const groups = await population.aggregate({
+    $select: { $count: "unordered" },
+    $groupBy: { status: { $exact: { $limit: FACET_LIMIT, $includeNullValue: true } } },
+  });
+  signal.throwIfAborted();
+  if (groups.length >= FACET_LIMIT) throw new Error("Too many distinct statuses to safely order results.");
+  const known = STATUS_ORDER.map(() => [] as Array<string | null>);
+  const unknown: Array<string | null> = [];
+  for (const group of groups) {
+    if (!group.$count) continue;
+    const value = group.$group.status ?? null;
+    const rank = STATUS_ORDER.findIndex(status => status === normalizeStatus(value ?? ""));
+    (rank < 0 ? unknown : known[rank]).push(value);
+  }
+  return { version: 1, filterKey, buckets: [...known, unknown].filter(bucket => bucket.length), index: 0 };
+}
+
+/** Fill one bounded page in canonical status order, preserving server pagination within each group. */
 export async function loadPopulationPage(
   source: PopulationSource, filters: PopulationFilters, cursor: string | undefined, signal: AbortSignal,
   vehicleSource?: VehicleSource,
 ): Promise<CommissioningPage> {
   signal.throwIfAborted();
   const population = await filteredPopulation(source, filters, signal, vehicleSource);
-  const page = await population.fetchPage({
-    $select: [...PROJECT_FIELDS],
-    $pageSize: PAGE_SIZE,
-    $nextPageToken: cursor,
-    $orderBy: { vin: "asc", projectConecned: "asc", pk: "asc" },
-    $snapshot: true,
-  });
+  const state = await statusPageCursor(population, filters, cursor, signal);
+  const data: ProjectRecord[] = [];
+  while (data.length < PAGE_SIZE && state.index < state.buckets.length) {
+    signal.throwIfAborted();
+    const bucket = population.where({ $or: state.buckets[state.index].map<PopulationCondition>(value => value === null
+      ? { status: { $isNull: true } } : { status: { $eq: value } }) });
+    const page = await bucket.fetchPage({
+      $select: [...PROJECT_FIELDS],
+      $pageSize: PAGE_SIZE - data.length,
+      $nextPageToken: state.token,
+      $orderBy: { vin: "asc", projectConecned: "asc", pk: "asc" },
+      $snapshot: true,
+    });
+    signal.throwIfAborted();
+    if (state.token && page.nextPageToken === state.token) throw new Error("Population query returned a repeated page token. Reload the results.");
+    data.push(...page.data);
+    state.token = page.nextPageToken;
+    // Preserve short/empty server pages with continuation tokens; avoid unbounded automatic requests.
+    if (state.token) break;
+    state.index++;
+  }
+  const nextPageToken = state.index < state.buckets.length ? JSON.stringify(state) : undefined;
+  const vehicles = vehicleSource ? await loadVehiclesForPage(vehicleSource, data, signal) : undefined;
   signal.throwIfAborted();
-  if (cursor && page.nextPageToken === cursor) throw new Error("Population query returned a repeated page token. Reload the results.");
-  const vehicles = vehicleSource ? await loadVehiclesForPage(vehicleSource, page.data, signal) : undefined;
-  signal.throwIfAborted();
-  return normalizeProjectPage(page, vehicles);
+  return normalizeProjectPage({ data, nextPageToken }, vehicles);
 }
 
 function combineOptions(groups: Array<{ value: string | null | undefined; count: number }>, normalize = (value: string) => value): FilterOption[] {

@@ -535,7 +535,8 @@ test("status variant resolution shares concurrent lookups and refreshes after ed
   ]);
   assert.equal(page.rows.length, 1);
   assert.equal(counts.associations, 1);
-  assert.equal(calls.filter(call => call.options.$groupBy).length, 1);
+  assert.equal(calls.filter(call => call.options.$groupBy && !call.condition).length, 1);
+  assert.equal(calls.filter(call => call.options.$groupBy && call.condition).length, 1);
   records.push({ $primaryKey: "b", pkLink: "v2", status: "bLoCkInG pOiNt" });
   assert.equal((await loadPopulationCounts(source, filters, signal())).associations, 2);
   const controller = new AbortController();
@@ -569,23 +570,105 @@ test("comment loading reads only the exact linked vehicle and preserves full mul
   await assert.rejects(loadVehicleComment(source, "v", controller.signal), { name: "AbortError" });
 });
 
-test("first-page loading makes one bounded request and later pages require explicit requests", async () => {
+test("status paging fetches only the requested records and reuses its plan across pages", async () => {
   const calls: QueryCall[] = [];
   const source = mockSource(population(), calls);
   const first = await loadPopulationPage(source, EMPTY_FILTERS, undefined, signal());
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   assert.equal(first.rows.length, PAGE_SIZE);
-  assert.equal(first.nextPageToken, "50");
-  assert.deepEqual(calls[0].options.$select, PROJECT_FIELDS);
-  assert.deepEqual(calls[0].options.$orderBy, { vin: "asc", projectConecned: "asc", pk: "asc" });
-  assert.equal(calls[0].options.$snapshot, true);
+  assert.equal(JSON.parse(first.nextPageToken!).token, "50");
+  assert.deepEqual(calls[1].options.$select, PROJECT_FIELDS);
+  assert.deepEqual(calls[1].options.$orderBy, { vin: "asc", projectConecned: "asc", pk: "asc" });
+  assert.equal(calls[1].options.$snapshot, true);
   const second = await loadPopulationPage(source, EMPTY_FILTERS, first.nextPageToken, signal());
   const last = await loadPopulationPage(source, EMPTY_FILTERS, second.nextPageToken, signal());
-  assert.equal(second.rows[0].key, "project-50");
+  assert.equal(second.rows[0].key, "project-101");
   assert.equal(last.rows.length, 20);
   assert.equal(last.nextPageToken, undefined);
   assert.equal(first.rows.length, 50);
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 5);
+  assert.equal(calls.filter(call => call.kind === "aggregate").length, 1);
+  assert.deepEqual(calls.filter(call => call.kind === "page").map(call => call.options.$pageSize), [50, 50, 40, 50]);
+});
+
+test("all status ranks and stored variants stay globally ordered across pages and backward navigation", async () => {
+  const variants = ["Customer Usage", "customer usage", "Functional Partial", "Blocking point", "BLOCKING POINT",
+    "Workshop Activities", "Shipment", "In transit/Shipment", ...STATUS_ORDER.slice(5)];
+  const records: ProjectRecord[] = Array.from({ length: 180 }, (_, index) => ({
+    $primaryKey: `row-${index}`, pk: `row-${index}`, vin: String(index).padStart(4, "0"),
+    status: variants[index % variants.length], projectConecned: index % 2 ? "A" : "B",
+  }));
+  records.push({ $primaryKey: "unknown", status: "Retired legacy" }, { $primaryKey: "null" }, { $primaryKey: "empty", status: "" });
+  const calls: QueryCall[] = [];
+  const source = mockSource(records, calls);
+  const expected = [...records].sort((left, right) => {
+    const rank = (record: ProjectRecord) => {
+      const index = STATUS_ORDER.findIndex(status => status === normalizeStatus(record.status ?? ""));
+      return index < 0 ? STATUS_ORDER.length : index;
+    };
+    return rank(left) - rank(right); // Input is already in VIN order within each rank.
+  });
+  const cursors: Array<string | undefined> = [undefined];
+  const keys: string[] = [];
+  do {
+    const page = await loadPopulationPage(source, EMPTY_FILTERS, cursors.at(-1), signal());
+    assert.equal(page.rows.length, Math.min(PAGE_SIZE, records.length - keys.length));
+    keys.push(...page.rows.map(record => record.key));
+    if (!page.nextPageToken) break;
+    cursors.push(page.nextPageToken);
+  } while (cursors.length < 10);
+  assert.deepEqual(keys, expected.map(record => record.$primaryKey));
+  assert.equal(new Set(keys).size, records.length);
+  assert.equal(calls.filter(call => call.kind === "aggregate").length, 1);
+  assert.ok(calls.filter(call => call.kind === "page").every(call => call.options.$pageSize! <= PAGE_SIZE));
+  const previous = await loadPopulationPage(source, EMPTY_FILTERS, cursors[1], signal());
+  assert.deepEqual(previous.rows.map(record => record.key), keys.slice(50, 100));
+  assert.equal(previous.nextPageToken, cursors[2]);
+});
+
+test("status boundaries, empty populations, filtering and refresh have no skipped or phantom pages", async () => {
+  const records: ProjectRecord[] = Array.from({ length: 50 }, (_, index) => ({ $primaryKey: `usage-${index}`, status: "Customer Usage", projectConecned: "A" }));
+  records.push({ $primaryKey: "blocked", status: "Blocking point", projectConecned: "A" }, { $primaryKey: "elsewhere", status: "Customer Usage", projectConecned: "B" });
+  const calls: QueryCall[] = [];
+  const source = mockSource(records, calls);
+  const filters = { ...EMPTY_FILTERS, projects: ["A"] };
+  const first = await loadPopulationPage(source, filters, undefined, signal());
+  assert.equal(first.rows.length, 50);
+  assert.equal(calls.filter(call => call.kind === "page").length, 1);
+  const last = await loadPopulationPage(source, filters, first.nextPageToken, signal());
+  assert.deepEqual(last.rows.map(record => record.key), ["blocked"]);
+  assert.equal(last.nextPageToken, undefined);
+  await assert.rejects(loadPopulationPage(source, { ...filters, projects: ["B"] }, first.nextPageToken, signal()), /no longer matches/);
+  records[0].status = "Scrapped";
+  const refreshed = await loadPopulationPage(source, filters, undefined, signal());
+  assert.equal(refreshed.rows.some(record => record.key === "usage-0"), false);
+  assert.equal(refreshed.rows.at(-1)!.key, "blocked");
+  assert.deepEqual((await loadPopulationPage(source, { ...filters, statuses: ["Blocking Point"] }, undefined, signal())).rows.map(record => record.key), ["blocked"]);
+  const emptyCalls: QueryCall[] = [];
+  assert.deepEqual(await loadPopulationPage(mockSource([], emptyCalls), EMPTY_FILTERS, undefined, signal()), { rows: [], nextPageToken: undefined });
+  assert.equal(emptyCalls.filter(call => call.kind === "page").length, 0);
+});
+
+test("ordered paging aborts between buckets and never publishes partial data on a bucket failure", async () => {
+  const controller = new AbortController();
+  const source = {
+    aggregate: async () => ["Customer Usage", "Blocking Point"].map(status => ({ $group: { status }, $count: 1 })),
+    where(condition: PopulationCondition) {
+      return { fetchPage: async () => {
+        if (matches({ $primaryKey: "usage", status: "Customer Usage" }, condition)) return { data: [{ $primaryKey: "usage" }] };
+        controller.abort();
+        return { data: [{ $primaryKey: "blocked" }] };
+      } };
+    },
+  } as unknown as PopulationSource;
+  await assert.rejects(loadPopulationPage(source, EMPTY_FILTERS, undefined, controller.signal), { name: "AbortError" });
+  const failing = { ...source, where(condition: PopulationCondition) {
+    return { fetchPage: async () => {
+      if (matches({ $primaryKey: "usage", status: "Customer Usage" }, condition)) return { data: [{ $primaryKey: "usage" }] };
+      throw new Error("Bucket access denied");
+    } };
+  } } as unknown as PopulationSource;
+  await assert.rejects(loadPopulationPage(failing, EMPTY_FILTERS, undefined, signal()), /Bucket access denied/);
 });
 
 test("server filters find associations beyond the first unfiltered page", async () => {
@@ -668,7 +751,7 @@ test("shared vehicle summary excludes unfinished-only while table totals retain 
   assert.deepEqual(await loadPopulationCounts(source, { ...filters, unfinishedOnly: false }, signal()), { vehicles: 2, associations: 2 });
 });
 
-test("an aggregation failure leaves the first page independently available", async () => {
+test("a failed status plan surfaces an error instead of silently returning unordered rows", async () => {
   const source = {
     async fetchPage() { return { data: [{ $primaryKey: "available" }] }; },
     async aggregate() { throw new Error("Aggregation unavailable"); },
@@ -677,16 +760,20 @@ test("an aggregation failure leaves the first page independently available", asy
     loadPopulationPage(source, EMPTY_FILTERS, undefined, signal()),
     loadPopulationCounts(source, EMPTY_FILTERS, signal()),
   ]);
-  assert.equal(page.status, "fulfilled");
-  if (page.status === "fulfilled") assert.equal(page.value.rows[0].key, "available");
+  assert.equal(page.status, "rejected");
+  if (page.status === "rejected") assert.match(page.reason.message, /Aggregation unavailable/);
   assert.equal(totals.status, "rejected");
 });
 
 test("an empty or short page retains its cursor for manual navigation", async () => {
-  const source = { async fetchPage() { return { data: [], nextPageToken: "continue" }; } } as unknown as PopulationSource;
+  const source = {
+    aggregate: async () => [{ $group: { status: "Customer Usage" }, $count: 1 }],
+    where() { return this; },
+    async fetchPage() { return { data: [], nextPageToken: "continue" }; },
+  } as unknown as PopulationSource;
   const page = await loadPopulationPage(source, EMPTY_FILTERS, undefined, signal());
   assert.equal(page.rows.length, 0);
-  assert.equal(page.nextPageToken, "continue");
+  assert.equal(JSON.parse(page.nextPageToken!).token, "continue");
 });
 
 test("query properties match the supplied schema and its unstarted association remains eligible", async () => {
@@ -708,10 +795,13 @@ test("page normalization preserves association keys and rejects missing identiti
 });
 
 test("repeated cursors are rejected and obsolete page or metadata responses are discarded", async () => {
-  const repeating = { async fetchPage() { return { data: [], nextPageToken: "repeat" }; } } as unknown as PopulationSource;
-  await assert.rejects(loadPopulationPage(repeating, EMPTY_FILTERS, "repeat", signal()), /repeated page token/);
+  const repeating = { where() { return this; }, async fetchPage() { return { data: [], nextPageToken: "repeat" }; } } as unknown as PopulationSource;
+  const cursor = JSON.stringify({ version: 1, filterKey: populationFilterKey(EMPTY_FILTERS), buckets: [["Customer Usage"]], index: 0, token: "repeat" });
+  await assert.rejects(loadPopulationPage(repeating, EMPTY_FILTERS, cursor, signal()), /repeated page token/);
   const pageController = new AbortController();
   const obsolete = {
+    aggregate: async () => [{ $group: { status: "Customer Usage" }, $count: 1 }],
+    where() { return this; },
     async fetchPage() { pageController.abort(); return { data: [{ $primaryKey: "obsolete" }] }; },
   } as unknown as PopulationSource;
   await assert.rejects(loadPopulationPage(obsolete, EMPTY_FILTERS, undefined, pageController.signal), { name: "AbortError" });
@@ -775,6 +865,8 @@ test("vehicle join batches unique page references by title and follows vehicle p
     { data: [{ title: "vehicle-b", vin: "SECOND-VIN" }] },
   ], conditions, calls);
   const projectSource = {
+    aggregate: async () => [{ $group: { status: null }, $count: 5 }],
+    where() { return this; },
     async fetchPage() {
       return { data: [
         { $primaryKey: "first", pkLink: "vehicle-a", vin: "OWN-VIN" },
@@ -794,7 +886,7 @@ test("vehicle join batches unique page references by title and follows vehicle p
   assert.equal(calls[0].$pageSize, PAGE_SIZE);
   assert.equal(calls[0].$snapshot, true);
   assert.equal(calls[1].$nextPageToken, "vehicle-next");
-  assert.equal(result.nextPageToken, "project-next");
+  assert.equal(JSON.parse(result.nextPageToken!).token, "project-next");
   assert.equal(result.rows.length, 5);
   assert.equal(result.rows[0].vin, "OWN-VIN");
   assert.equal(result.rows[1].vin, "MOTHER-VIN");
@@ -1010,7 +1102,7 @@ test("characteristic matching spans every vehicle page and excludes all rows whe
   const first = await loadPopulationPage(projects, filters, undefined, signal(), vehicles);
   const second = await loadPopulationPage(projects, filters, first.nextPageToken, signal(), vehicles);
   assert.equal(first.rows.length, 50);
-  assert.equal(second.rows[0].key, "project-50");
+  assert.equal(second.rows[0].key, "project-101");
   assert.deepEqual(await loadPopulationCounts(projects, filters, signal(), vehicles), { associations: 120, vehicles: 60 });
   const emptyFilters = { ...filters, characteristics: { energy: ["ICE"] } };
   const missingAndEmpty = mockSource([{ $primaryKey: "null" }, { $primaryKey: "empty", pkLink: "" }], []);
