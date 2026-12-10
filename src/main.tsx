@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import { HiddenVehicleManagementDropdownMapping, updateVehicleCommissioning, VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
+import { updateVehicleCommissioning, VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
 import { FoundryWidget, useFoundryWidgetContext } from "@osdk/widget.client-react";
 import MainConfig from "./main.config.js";
 import { client } from "./client.js";
@@ -10,10 +10,10 @@ import {
   loadPopulationCounts, localToday, populationFilterKey, IDENTIFIER_LABELS, vehicleIdentifierText,
   CHARACTERISTIC_FIELDS, CHARACTERISTIC_LABELS, createCharacteristicOptionsLoader, type CharacteristicOptions,
   buildSaveOperations, changedProjectFields, editCommentDraft, editStatusDraft, isFunctionalPartial,
-  loadStatusChoices, loadVehicleComment, OPERATIONAL_VALUES, projectValues, saveCommissioningChanges,
+  STATUS_ORDER, normalizeStatus, compareStatuses, expandStatusValues, loadVehicleComment, OPERATIONAL_VALUES, projectValues, saveCommissioningChanges,
   SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection, syncSharedFilters,
   type SharedFilters, type SharedFilterField,
-  validateProjectDraft, type CommentDraft, type SaveFailure, type StatusSource,
+  validateProjectDraft, type CommentDraft, type SaveFailure,
   type CommissioningDates, type CommissioningRow, type DateDraft,
   type DateField, type FilterOption, type PopulationFilters, type PopulationSource,
   type PopulationCounts, type PopulationOptions, type VehicleSource, type VehicleIdentifier,
@@ -23,7 +23,6 @@ import "./widget.css";
 interface WidgetProps {
   source?: PopulationSource;
   vehicleSource?: VehicleSource;
-  statusSource?: StatusSource;
   todayReference?: string;
   hostError?: string;
   sharedFilters?: SharedFilters;
@@ -37,7 +36,7 @@ interface WidgetProps {
 
 const NO_OPTIONS: FilterOption[] = [];
 
-function FilterMenu({ label, allLabel = `All ${label.toLowerCase()}`, options, selected, loading, onChange, countUnit, appearance }: {
+function FilterMenu({ label, allLabel = `All ${label.toLowerCase()}`, options, selected, loading, onChange, countUnit, appearance, sortValues }: {
   label: string;
   allLabel?: string;
   options: FilterOption[];
@@ -46,17 +45,18 @@ function FilterMenu({ label, allLabel = `All ${label.toLowerCase()}`, options, s
   onChange: (values: string[]) => void;
   countUnit?: string;
   appearance?: (value: string) => string;
+  sortValues?: (left: string, right: string) => number;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const values = useMemo(() => {
     const available = new Map<string, number | undefined>(options.map(option => [option.value, option.count]));
     for (const value of selected) if (!available.has(value)) available.set(value, countUnit ? 0 : undefined);
-    return [...available].sort(([a], [b]) => a.localeCompare(b));
-  }, [options, selected, countUnit]);
+    return [...available].sort(([a], [b]) => sortValues ? sortValues(a, b) : a.localeCompare(b));
+  }, [options, selected, countUnit, sortValues]);
   const matches = values.filter(([value]) => (value || "Not specified").toLowerCase().includes(query.trim().toLowerCase()));
   // Identity fields can have thousands of values. Keep selections visible and search the rest.
-  const shown = [...matches.filter(([value]) => selected.includes(value)),
+  const shown = sortValues ? matches : [...matches.filter(([value]) => selected.includes(value)),
     ...matches.filter(([value]) => !selected.includes(value)).slice(0, 100)];
   return (
     <div className="filter-field">
@@ -405,19 +405,16 @@ function normalizeVehicleIdentifier(value?: string): VehicleIdentifier {
   return value && Object.prototype.hasOwnProperty.call(IDENTIFIER_LABELS, value) ? value as VehicleIdentifier : "title_";
 }
 
-export function CommissioningWidget({ source, vehicleSource, statusSource, todayReference, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle,
+export function CommissioningWidget({ source, vehicleSource, todayReference, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle,
   vehicleIdentifierReference, unfinishedOnlyReference, onVehicleIdentifierChange, onUnfinishedOnlyChange }: WidgetProps) {
   const [drafts, setDrafts] = useState(new Map<string, DateDraft>());
   const [commentDrafts, setCommentDrafts] = useState(new Map<string, CommentDraft>());
   const [editorRow, setEditorRow] = useState<CommissioningRow>();
   const [detailsRow, setDetailsRow] = useState<CommissioningRow>();
   const closeDetails = useCallback(() => setDetailsRow(undefined), []);
-  const editorOpen = Boolean(editorRow);
   const editorVehicleKey = editorRow?.vehicleKey;
   const editorClose = useRef<HTMLButtonElement>(null);
   const editorTrigger = useRef<HTMLButtonElement | null>(null);
-  const [statusChoices, setStatusChoices] = useState<{ values: string[]; loading: boolean; error: string }>({ values: [], loading: true, error: "" });
-  const [statusRetry, setStatusRetry] = useState(0);
   const [commentState, setCommentState] = useState<{ key?: string; value: string | null; loading: boolean; error: string }>({ value: null, loading: true, error: "" });
   const [commentRetry, setCommentRetry] = useState(0);
   const [saving, setSaving] = useState(false);
@@ -447,7 +444,8 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
       // Only named values can round-trip through Workshop; keep Not specified local.
       const values = sharedFilterValues(next, field).filter(value => value !== "");
       const previousValues = sharedFilterValues(previous, field).filter(value => value !== "");
-      if (!sameSelection(previousValues, values)) onSharedFilterChange?.(field, values);
+      if (!sameSelection(previousValues, values)) onSharedFilterChange?.(field,
+        field === "statuses" ? expandStatusValues(values, options?.statusVariants) : values);
     }
     if (previous.unfinishedOnly !== next.unfinishedOnly) onUnfinishedOnlyChange?.(next.unfinishedOnly);
   }
@@ -507,22 +505,6 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
     observer.observe(region);
     return () => observer.disconnect();
   }, []);
-
-  useEffect(() => {
-    if (!editorOpen) return;
-    const controller = new AbortController();
-    setStatusChoices({ values: [], loading: true, error: "" });
-    if (!statusSource) {
-      setStatusChoices({ values: [], loading: false, error: "Status catalogue is not connected." });
-      return () => controller.abort();
-    }
-    loadStatusChoices(statusSource, controller.signal).then(values => {
-      if (!controller.signal.aborted) setStatusChoices({ values, loading: false, error: values.length ? "" : "No status choices are available." });
-    }).catch(error => {
-      if (!controller.signal.aborted) setStatusChoices({ values: [], loading: false, error: error instanceof Error ? error.message : "Status choices could not be loaded." });
-    });
-    return () => controller.abort();
-  }, [editorOpen, statusSource, statusRetry]);
 
   useEffect(() => {
     if (editorVehicleKey === undefined) return;
@@ -826,7 +808,7 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
           </label>
           <FilterMenu label="Projects" options={options?.projects ?? NO_OPTIONS} selected={filters.projects} loading={!options && !optionsError}
             onChange={projects => { setFilters(previous => ({ ...previous, projects })); setReviewingDrafts(false); }} />
-          <FilterMenu label="Current project status" allLabel="All statuses" appearance={statusAppearance} countUnit={options ? "project follow-ups" : undefined} options={options?.statuses ?? NO_OPTIONS} selected={filters.statuses} loading={!options && !optionsError}
+          <FilterMenu label="Current project status" allLabel="All statuses" appearance={statusAppearance} sortValues={compareStatuses} countUnit={options ? "project follow-ups" : undefined} options={options?.statuses ?? NO_OPTIONS} selected={filters.statuses} loading={!options && !optionsError}
             onChange={statuses => { setFilters(previous => ({ ...previous, statuses })); setReviewingDrafts(false); }} />
           <div className="filter-field characteristics-trigger">
             <span className="field-label">Vehicle filters</span>
@@ -1043,14 +1025,13 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
                           <div className="project-editor-fields" role="group" aria-labelledby={`${editorId}-project-heading`}>
                             <h4 id={`${editorId}-project-heading`}>Project fields</h4>
                             <div><label htmlFor={`${editorId}-status`}>Current status</label>
-                              <select id={`${editorId}-status`} value={values.status} disabled={statusChoices.loading || !statusChoices.values.length}
+                              <select id={`${editorId}-status`} value={normalizeStatus(values.status)}
                                 aria-invalid={Boolean(validation.status)} aria-describedby={`${editorId}-status-note`}
                                 onChange={event => setDrafts(previous => editStatusDraft(previous, row, { status: event.target.value }))}>
-                                {!statusChoices.values.includes(values.status) && <option value={values.status} disabled>{values.status || "Select status"}</option>}
-                                {statusChoices.values.map(status => <option key={status} value={status}>{status}</option>)}
+                                {!STATUS_ORDER.some(status => status === normalizeStatus(values.status)) && <option value={values.status} disabled>{values.status || "Select status"}</option>}
+                                {STATUS_ORDER.map(status => <option key={status} value={status}>{status}</option>)}
                               </select>
-                              <small id={`${editorId}-status-note`} className={validation.status ? "field-error" : undefined}>{validation.status || (statusChoices.loading ? "Loading status choices…" : "Applies to this project only.")}</small>
-                              {statusChoices.error && <div className="editor-error" role="status">{statusChoices.error}<button type="button" className="text-button" onClick={() => setStatusRetry(value => value + 1)}>Retry choices</button></div>}
+                              <small id={`${editorId}-status-note`} className={validation.status ? "field-error" : undefined}>{validation.status || "Applies to this project only."}</small>
                             </div>
                             <div><label htmlFor={`${editorId}-operational`}>% Operational</label>
                               <select id={`${editorId}-operational`} value={isFunctionalPartial(values.status) && OPERATIONAL_VALUES.some(value => value === values.operational) ? values.operational ?? "" : ""}
@@ -1111,7 +1092,6 @@ function ConnectedCommissioning() {
   const population = parameters.values.population?.objectSet;
   const ready = parameters.state === "loaded" || parameters.state === "reloading";
   const vehicleSource = useMemo(() => client(VmVehicleManagementMain), []);
-  const statusSource = useMemo(() => client(HiddenVehicleManagementDropdownMapping), []);
   const associationSource = useMemo(() => client(VehicleManagementByProjectTable1), []);
   const source = ready ? population ?? associationSource : undefined;
   const values = parameters.values;
@@ -1148,7 +1128,6 @@ function ConnectedCommissioning() {
     <CommissioningWidget
       source={source}
       vehicleSource={vehicleSource}
-      statusSource={statusSource}
       todayReference={parameters.values.today}
       hostError={parameters.state === "failed" ? "Workshop parameters could not be loaded. Check the widget bindings." : undefined}
       sharedFilters={sharedFilters}

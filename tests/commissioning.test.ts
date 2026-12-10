@@ -11,9 +11,9 @@ import {
   type VehicleRecord, type VehicleSource,
   CHARACTERISTIC_FIELDS, buildCharacteristicFilter, loadCharacteristicOptions,
   CHOICE_PAGE_SIZE, CHOICE_CONCURRENCY, CHOICE_CACHE_TTL_MS, createCharacteristicOptionsLoader,
-  buildSaveOperations, changedProjectFields, editCommentDraft, editStatusDraft, loadStatusChoices,
+  buildSaveOperations, changedProjectFields, editCommentDraft, editStatusDraft,
+  STATUS_ORDER, normalizeStatus, compareStatuses, expandStatusValues,
   loadVehicleComment, projectValues, saveCommissioningChanges, validateProjectDraft,
-  type StatusSource,
   type CommissioningDates, type CommissioningRow, type ProjectRecord, type PopulationCondition, type PopulationSource,
 } from "../src/services/commissioning.ts";
 
@@ -228,9 +228,10 @@ test("widget selection handlers emit only changed fields, and clearing sends emp
   const current = { current: initial };
   const events: Array<{ field: string; values: string[] }> = [];
   const unfinishedEvents: boolean[] = [];
-  const update = new Function("filtersRef", "commitFilters", "onSharedFilterChange", "SHARED_FILTER_FIELDS", "sharedFilterValues", "sameSelection", "onUnfinishedOnlyChange",
+  const update = new Function("filtersRef", "commitFilters", "onSharedFilterChange", "SHARED_FILTER_FIELDS", "sharedFilterValues", "sameSelection", "onUnfinishedOnlyChange", "expandStatusValues", "options",
     stripTypeScriptTypes(handler) + "\nreturn setFilters;")(current, () => {}, (field: string, values: string[]) => events.push({ field, values }),
-      SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection, (value: boolean) => unfinishedEvents.push(value));
+      SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection, (value: boolean) => unfinishedEvents.push(value), expandStatusValues,
+      { statusVariants: ["Blocking point", "Blocking Point"] });
   update((previous: typeof initial) => ({ ...previous, characteristics: { ...previous.characteristics, step: ["X2"] } }));
   assert.deepEqual(events, [{ field: "step", values: ["X2"] }]);
   assert.deepEqual(current.current.characteristics?.energy, ["BEV"]);
@@ -240,6 +241,11 @@ test("widget selection handlers emit only changed fields, and clearing sends emp
   update(EMPTY_FILTERS);
   assert.deepEqual(events.slice(1), [{ field: "energy", values: [] }, { field: "step", values: [] }]);
   assert.deepEqual(unfinishedEvents, [true, false]);
+  update({ ...EMPTY_FILTERS, statuses: ["Blocking Point"] });
+  assert.deepEqual(events.at(-1), { field: "statuses", values: ["Blocking Point", "Blocking point"] });
+  const echo = { statuses: ["Blocking Point", "Blocking point"] };
+  current.current = syncSharedFilters(current.current, {}, echo);
+  assert.deepEqual(current.current.statuses, ["Blocking Point"]);
 });
 
 test("missing selections survive named-value host updates for every shared field", () => {
@@ -262,9 +268,9 @@ test("Not specified stays local while mixed selections, removals and reset emit 
   const handler = source.slice(source.indexOf("  function setFilters("), source.indexOf("  const [request, setRequest]"));
   const current = { current: EMPTY_FILTERS };
   const events: Array<{ field: string; values: string[] }> = [];
-  const update = new Function("filtersRef", "commitFilters", "onSharedFilterChange", "SHARED_FILTER_FIELDS", "sharedFilterValues", "sameSelection", "onUnfinishedOnlyChange",
+  const update = new Function("filtersRef", "commitFilters", "onSharedFilterChange", "SHARED_FILTER_FIELDS", "sharedFilterValues", "sameSelection", "onUnfinishedOnlyChange", "expandStatusValues", "options",
     stripTypeScriptTypes(handler) + "\nreturn setFilters;")(current, () => {}, (field: string, values: string[]) => events.push({ field, values }),
-      SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection, undefined);
+      SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection, undefined, expandStatusValues, undefined);
   const select = (values: string[]) => update((previous: typeof EMPTY_FILTERS) => ({ ...previous, characteristics: { ...previous.characteristics, drivetrain: values } }));
   select([""]);
   assert.equal(events.length, 0);
@@ -478,17 +484,73 @@ test("save executor serializes shared-vehicle updates, reports partial failures 
   assert.equal(projects.size, 2); // Executor leaves UI draft reconciliation to confirmed outcomes.
 });
 
-test("status catalogue pages preserve exact spelling and returned order while deduplicating", async () => {
-  const requests: unknown[] = [];
-  const source = { async fetchPage(options: { $nextPageToken?: string }) {
-    requests.push(options);
-    return options.$nextPageToken ? { data: [{ newStatus: "Flying Test" }, { newStatus: "Functional Partial" }] }
-      : { data: [{ newStatus: "Functional Partial" }, { newStatus: null }, { newStatus: "" }], nextPageToken: "next" };
-  } } as unknown as StatusSource;
-  assert.deepEqual(await loadStatusChoices(source, signal()), ["Functional Partial", "Flying Test"]);
-  assert.equal(requests.length, 2);
-  const repeated = { async fetchPage() { return { data: [], nextPageToken: "again" }; } } as unknown as StatusSource;
-  await assert.rejects(loadStatusChoices(repeated, signal()), /repeated page token/);
+test("canonical statuses merge casing and shipment aliases in the client's exact order", () => {
+  assert.deepEqual(STATUS_ORDER, ["Customer Usage", "Functional Partial", "Blocking Point", "Workshop Activities", "In transit / Shipment",
+    "Flying Test", "Update xCU", "Commissioning Phase 1", "Commissioning Phase 2", "Commissioning Phase 3",
+    "Commissioning Phase 4", "Commissioning Phase 5", "General Assembly", "Scrapped"]);
+  assert.equal(normalizeStatus(" blocking point "), "Blocking Point");
+  assert.equal(normalizeStatus("COMMISSIONING   PHASE 2"), "Commissioning Phase 2");
+  assert.equal(normalizeStatus("Shipment"), "In transit / Shipment");
+  assert.equal(normalizeStatus("In Transit/Shipment"), "In transit / Shipment");
+  assert.equal(normalizeStatus("Update XCU"), "Update xCU");
+  assert.equal(normalizeStatus("Unrecognized"), "Unrecognized");
+  assert.deepEqual([...STATUS_ORDER].reverse().sort(compareStatuses), STATUS_ORDER);
+  const hydrated = syncSharedFilters(EMPTY_FILTERS, {}, { statuses: ["Blocking point", "Blocking Point", "shipment"] });
+  assert.deepEqual(hydrated.statuses, ["Blocking Point", "In transit / Shipment"]);
+  assert.deepEqual(expandStatusValues(["Blocking Point"], ["Blocking point", "BLOCKING POINT", "Flying Test"]),
+    ["Blocking Point", "Blocking point", "BLOCKING POINT"]);
+});
+
+test("canonical status filters retain all actual variants, merged counts and project scope", async () => {
+  const source = mockSource([
+    { $primaryKey: "a", pkLink: "v1", projectConecned: "A", status: "Blocking point" },
+    { $primaryKey: "b", pkLink: "v2", projectConecned: "A", status: "Blocking Point" },
+    { $primaryKey: "c", pkLink: "v3", projectConecned: "A", status: "BLOCKING POINT" },
+    { $primaryKey: "d", pkLink: "v4", projectConecned: "B", status: "Blocking point" },
+    { $primaryKey: "e", pkLink: "v5", projectConecned: "A", status: "Shipment" },
+    { $primaryKey: "f", pkLink: "v6", projectConecned: "A", status: "In transit/Shipment" },
+    { $primaryKey: "g", pkLink: "v7", projectConecned: "A", status: "Customer Usage" },
+  ], []);
+  const options = await loadPopulationOptions(source, signal(), ["A"]);
+  assert.deepEqual(options.statuses, [
+    { value: "Customer Usage", count: 1 }, { value: "Blocking Point", count: 3 }, { value: "In transit / Shipment", count: 2 },
+  ]);
+  const filters = { ...EMPTY_FILTERS, projects: ["A"], statuses: ["Blocking Point"] };
+  assert.deepEqual((await loadPopulationPage(source, filters, undefined, signal())).rows.map(value => value.key), ["a", "b", "c"]);
+  assert.deepEqual(await loadPopulationCounts(source, filters, signal()), { associations: 3, vehicles: 3 });
+  assert.equal((await loadPopulationCounts(source, { ...filters, statuses: ["In transit / Shipment"] }, signal())).associations, 2);
+  assert.equal((await loadPopulationCounts(source, { ...filters, statuses: [] }, signal())).associations, 6);
+  const unchanged = row("legacy"); unchanged.status = "Blocking point";
+  assert.equal(normalizeStatus(unchanged.status), "Blocking Point");
+  assert.deepEqual(changedProjectFields({ base: unchanged, dates: unchanged.dates }), []);
+});
+
+test("status variant resolution shares concurrent lookups and refreshes after edits", async () => {
+  const records: ProjectRecord[] = [{ $primaryKey: "a", pkLink: "v1", status: "Blocking point" }];
+  const calls: QueryCall[] = [];
+  const source = mockSource(records, calls);
+  const filters = { ...EMPTY_FILTERS, statuses: ["Blocking Point"] };
+  const [page, counts] = await Promise.all([
+    loadPopulationPage(source, filters, undefined, signal()), loadPopulationCounts(source, filters, signal()),
+  ]);
+  assert.equal(page.rows.length, 1);
+  assert.equal(counts.associations, 1);
+  assert.equal(calls.filter(call => call.options.$groupBy).length, 1);
+  records.push({ $primaryKey: "b", pkLink: "v2", status: "bLoCkInG pOiNt" });
+  assert.equal((await loadPopulationCounts(source, filters, signal())).associations, 2);
+  const controller = new AbortController();
+  const cancelled = { aggregate: async () => {
+    controller.abort(); return [{ $group: { status: "Blocking point" }, $count: 1 }];
+  } } as unknown as PopulationSource;
+  await assert.rejects(loadPopulationPage(cancelled, filters, undefined, controller.signal), { name: "AbortError" });
+  let fail = true;
+  const recovering = { aggregate: async () => {
+    if (fail) throw new Error("Status lookup denied");
+    return [];
+  }, where: () => source } as unknown as PopulationSource;
+  await assert.rejects(loadPopulationCounts(recovering, filters, signal()), /Status lookup denied/);
+  fail = false;
+  assert.equal((await loadPopulationCounts(recovering, filters, signal())).associations, 2);
 });
 
 test("comment loading reads only the exact linked vehicle and preserves full multiline content", async () => {
@@ -532,7 +594,7 @@ test("server filters find associations beyond the first unfiltered page", async 
     search: " vin-05 ", projects: ["B"], statuses: ["Customer Usage"], unfinishedOnly: true,
   }, undefined, signal());
   assert.deepEqual(result.rows.map(item => item.key), ["project-53", "project-55", "project-59"]);
-  assert.ok(calls[0].condition);
+  assert.ok(calls.find(call => call.kind === "page")?.condition);
 });
 
 test("filters preserve null and empty options and combine selections within each field", () => {
@@ -571,7 +633,7 @@ test("facet counts merge missing and empty values under Not specified", async ()
   ], []);
   const options = await loadPopulationOptions(source, signal());
   assert.deepEqual(options.projects, [{ value: "", count: 2 }, { value: "A", count: 1 }]);
-  assert.deepEqual(options.statuses[0], { value: "", count: 2 });
+  assert.deepEqual(options.statuses.find(option => option.value === ""), { value: "", count: 2 });
 });
 
 test("status choice counts use selected projects and association units while project choices remain global", async () => {

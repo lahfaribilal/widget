@@ -1,5 +1,5 @@
 import type { ObjectSet } from "@osdk/client";
-import type { HiddenVehicleManagementDropdownMapping, VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
+import type { VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
 
 export const PAGE_SIZE = 50;
 export const CHOICE_PAGE_SIZE = 200;
@@ -8,7 +8,30 @@ export const CHOICE_CACHE_TTL_MS = 5 * 60_000;
 const FACET_LIMIT = 10_000;
 export type PopulationSource = ObjectSet<VehicleManagementByProjectTable1>;
 export type VehicleSource = ObjectSet<VmVehicleManagementMain>;
-export type StatusSource = ObjectSet<HiddenVehicleManagementDropdownMapping>;
+export const STATUS_ORDER = [
+  "Customer Usage", "Functional Partial", "Blocking Point", "Workshop Activities", "In transit / Shipment",
+  "Flying Test", "Update xCU", "Commissioning Phase 1", "Commissioning Phase 2", "Commissioning Phase 3",
+  "Commissioning Phase 4", "Commissioning Phase 5", "General Assembly", "Scrapped",
+] as const;
+
+const statusKey = (value: string) => value.trim().replace(/\s+/g, " ").replace(/\s*\/\s*/g, "/").toLowerCase();
+const STATUS_LABELS = new Map<string, string>(STATUS_ORDER.map(value => [statusKey(value), value]));
+STATUS_LABELS.set("shipment", "In transit / Shipment");
+
+export function normalizeStatus(value: string): string {
+  return STATUS_LABELS.get(statusKey(value)) ?? value;
+}
+
+export function compareStatuses(left: string, right: string): number {
+  const rank = (value: string) => STATUS_ORDER.findIndex(status => status === normalizeStatus(value));
+  const a = rank(left), b = rank(right);
+  return (a < 0 ? STATUS_ORDER.length : a) - (b < 0 ? STATUS_ORDER.length : b) || left.localeCompare(right);
+}
+
+export function expandStatusValues(selected: readonly string[], stored: readonly string[] = []): string[] {
+  const canonical = new Set(selected.map(normalizeStatus));
+  return [...new Set([...selected, ...selected.map(normalizeStatus), ...stored.filter(value => canonical.has(normalizeStatus(value)))])];
+}
 export const VEHICLE_FIELDS = ["title", "title_", "vin", "vehicleId", "contremarque"] as const;
 export const CHARACTERISTIC_LABELS = {
   vehicleId: "Vehicle ID", contremarque: "Contremarque", vin: "VIN", usageType: "Usage Type",
@@ -104,6 +127,7 @@ export interface PopulationOptions {
   projects: FilterOption[];
   statuses: FilterOption[];
   limited: boolean;
+  statusVariants?: string[];
 }
 
 export interface PopulationCounts {
@@ -126,7 +150,7 @@ export interface CommentDraft {
 }
 
 export const OPERATIONAL_VALUES = ["25%", "50%", "75%"] as const;
-export const isFunctionalPartial = (status: string): boolean => status.toLowerCase() === "functional partial";
+export const isFunctionalPartial = (status: string): boolean => normalizeStatus(status) === "Functional Partial";
 
 export interface CommissioningUpdate {
   project: string;
@@ -168,7 +192,8 @@ export type SharedFilterField = typeof SHARED_FILTER_FIELDS[number];
 export type SharedFilters = Partial<Record<SharedFilterField, string[]>>;
 
 export function sharedFilterValues(filters: PopulationFilters, field: SharedFilterField): string[] {
-  return field === "projects" || field === "statuses" ? filters[field] : filters.characteristics?.[field] ?? [];
+  return field === "statuses" ? [...new Set(filters.statuses.map(normalizeStatus))]
+    : field === "projects" ? filters.projects : filters.characteristics?.[field] ?? [];
 }
 
 export function sameSelection(left: readonly string[] = [], right: readonly string[] = []): boolean {
@@ -180,7 +205,7 @@ export function syncSharedFilters(current: PopulationFilters, previous: SharedFi
   let result = current;
   for (const field of SHARED_FILTER_FIELDS) {
     if (sameSelection(previous[field], incoming[field])) continue;
-    const values = [...new Set(incoming[field] ?? [])];
+    const values = [...new Set((incoming[field] ?? []).map(value => field === "statuses" ? normalizeStatus(value) : value))];
     // Missing values are widget-local: Workshop's string-term bridge cannot represent them.
     if (sharedFilterValues(result, field).includes("") && !values.includes("")) values.push("");
     if (sameSelection(sharedFilterValues(result, field), values)) continue;
@@ -349,7 +374,7 @@ export function populationFilterKey(filters: PopulationFilters): string {
   ]);
 }
 
-export function buildPopulationFilter(filters: PopulationFilters, vehicleKeys: readonly string[] = []): PopulationCondition | undefined {
+export function buildPopulationFilter(filters: PopulationFilters, vehicleKeys: readonly string[] = [], statusVariants: readonly string[] = []): PopulationCondition | undefined {
   const conditions: PopulationCondition[] = [];
   if (filters.projects.length) {
     conditions.push({ $or: filters.projects.flatMap<PopulationCondition>(value => value
@@ -357,7 +382,7 @@ export function buildPopulationFilter(filters: PopulationFilters, vehicleKeys: r
       : [{ projectConecned: { $isNull: true } }, { projectConecned: { $eq: "" } }]) });
   }
   if (filters.statuses.length) {
-    conditions.push({ $or: filters.statuses.flatMap<PopulationCondition>(value => value
+    conditions.push({ $or: expandStatusValues(filters.statuses, statusVariants).flatMap<PopulationCondition>(value => value
       ? [{ status: { $eq: value } }]
       : [{ status: { $isNull: true } }, { status: { $eq: "" } }]) });
   }
@@ -401,7 +426,9 @@ async function filteredPopulation(
 ): Promise<PopulationSource> {
   const keys = vehicles && filters.search.trim() ? await searchVehicleKeys(vehicles, filters.search, signal) : [];
   signal.throwIfAborted();
-  const condition = buildPopulationFilter(filters, keys);
+  const variants = filters.statuses.some(Boolean) ? await loadStoredStatuses(source) : [];
+  signal.throwIfAborted();
+  const condition = buildPopulationFilter(filters, keys, variants);
   const population = condition ? source.where(condition) : source;
   const characteristics = buildCharacteristicFilter(filters.characteristics);
   if (!characteristics) return population;
@@ -602,13 +629,31 @@ export async function loadPopulationPage(
   return normalizeProjectPage(page, vehicles);
 }
 
-function combineOptions(groups: Array<{ value: string | null | undefined; count: number }>): FilterOption[] {
+function combineOptions(groups: Array<{ value: string | null | undefined; count: number }>, normalize = (value: string) => value): FilterOption[] {
   const options = new Map<string, number>();
   for (const group of groups) {
-    const value = group.value ?? "";
+    const value = normalize(group.value ?? "");
     options.set(value, (options.get(value) ?? 0) + group.count);
   }
   return [...options].map(([value, count]) => ({ value, count })).sort((a, b) => a.value.localeCompare(b.value));
+}
+
+// Resolve exact stored spellings without loading records or requiring regex indexing.
+// Share concurrent lookups, but do not cache completed results across edits/refreshes.
+const pendingStatusLookups = new WeakMap<PopulationSource, Promise<string[]>>();
+async function loadStoredStatuses(source: PopulationSource): Promise<string[]> {
+  let pending = pendingStatusLookups.get(source);
+  if (!pending) {
+    pending = source.aggregate({
+      $select: { $count: "unordered" },
+      $groupBy: { status: { $exact: { $limit: FACET_LIMIT, $includeNullValue: true } } },
+    }).then(groups => {
+      if (groups.length >= FACET_LIMIT) throw new Error("Too many distinct statuses to safely match variants.");
+      return groups.flatMap(group => group.$group.status ? [group.$group.status] : []);
+    }).finally(() => pendingStatusLookups.delete(source));
+    pendingStatusLookups.set(source, pending);
+  }
+  return pending;
 }
 
 /** Project choices span the bound population; status counts use selected projects, independent of table pages. */
@@ -629,7 +674,9 @@ export async function loadPopulationOptions(source: PopulationSource, signal: Ab
   signal.throwIfAborted();
   return {
     projects: combineOptions(projects.map(group => ({ value: group.$group.projectConecned, count: group.$count }))),
-    statuses: combineOptions(statuses.map(group => ({ value: group.$group.status, count: group.$count }))),
+    statuses: combineOptions(statuses.map(group => ({ value: group.$group.status, count: group.$count })), normalizeStatus)
+      .sort((a, b) => compareStatuses(a.value, b.value)),
+    statusVariants: statuses.flatMap(group => group.$group.status ? [group.$group.status] : []),
     limited: projects.length >= FACET_LIMIT || statuses.length >= FACET_LIMIT,
   };
 }
@@ -715,24 +762,6 @@ export function validateProjectDraft(draft: DateDraft, today: string): DateError
     errors.operational = "Select 25%, 50%, or 75%.";
   }
   return errors;
-}
-
-export async function loadStatusChoices(source: StatusSource, signal: AbortSignal): Promise<string[]> {
-  const values = new Set<string>();
-  const seen = new Set<string>();
-  let cursor: string | undefined;
-  do {
-    signal.throwIfAborted();
-    const page = await source.fetchPage({ $select: ["newStatus"], $pageSize: CHOICE_PAGE_SIZE,
-      $nextPageToken: cursor, $snapshot: true });
-    signal.throwIfAborted();
-    for (const record of page.data) if (record.newStatus?.trim()) values.add(record.newStatus);
-    cursor = page.nextPageToken;
-    if (cursor && seen.has(cursor)) throw new Error("Status choices returned a repeated page token.");
-    if (cursor) seen.add(cursor);
-  } while (cursor);
-  // Keep the mapping's returned order and exact strings; no invented catalogue or sort metadata.
-  return [...values];
 }
 
 export async function loadVehicleComment(source: VehicleSource, vehicleKey: string, signal: AbortSignal): Promise<string | null> {
