@@ -1053,12 +1053,10 @@ export function CommissioningWidget({ source, vehicleSource, statusSource, today
                               {statusChoices.error && <div className="editor-error" role="status">{statusChoices.error}<button type="button" className="text-button" onClick={() => setStatusRetry(value => value + 1)}>Retry choices</button></div>}
                             </div>
                             <div><label htmlFor={`${editorId}-operational`}>% Operational</label>
-                              <select id={`${editorId}-operational`} value={isFunctionalPartial(values.status) ? values.operational ?? "" : ""}
+                              <select id={`${editorId}-operational`} value={isFunctionalPartial(values.status) && OPERATIONAL_VALUES.some(value => value === values.operational) ? values.operational ?? "" : ""}
                                 disabled={!isFunctionalPartial(values.status)} aria-invalid={Boolean(validation.operational)} aria-describedby={`${editorId}-operational-note`}
                                 onChange={event => setDrafts(previous => editStatusDraft(previous, row, { operational: event.target.value || null }))}>
                                 <option value="">{isFunctionalPartial(values.status) ? "Select %" : "Not applicable"}</option>
-                                {isFunctionalPartial(values.status) && values.operational && !OPERATIONAL_VALUES.some(value => value === values.operational)
-                                  && <option value={values.operational} disabled>{values.operational}</option>}
                                 {OPERATIONAL_VALUES.map(value => <option key={value} value={value}>{value}</option>)}
                               </select>
                               <small id={`${editorId}-operational-note`} className={validation.operational ? "field-error" : undefined}>{validation.operational || (isFunctionalPartial(values.status) ? "Required for Functional Partial." : "Cleared when another status is saved.")}</small>
