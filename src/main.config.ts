@@ -36,6 +36,7 @@ export default defineConfig({
     selectedVin: { displayName: "Software configuration VIN", type: "string" },
   },
   events: {
+    commissioningSaved: { displayName: "Commissioning saved", parameterUpdateIds: [] },
     vehicleIdentifierChanged: { displayName: "Vehicle identifier changed", parameterUpdateIds: ["vehicleIdentifier"] },
     unfinishedOnlyChanged: { displayName: "Only unfinished commissioning changed", parameterUpdateIds: ["unfinishedOnly"] },
     projectsChanged: { displayName: "Shared projects changed", parameterUpdateIds: ["selectedProjects"] },

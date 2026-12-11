@@ -32,6 +32,7 @@ interface WidgetProps {
   onUnfinishedOnlyChange?: (value: boolean) => void;
   onSharedFilterChange?: (field: SharedFilterField, values: string[]) => void;
   onOpenVehicle?: (row: CommissioningRow) => void;
+  onCommissioningSaved?: () => void;
 }
 
 const NO_OPTIONS: FilterOption[] = [];
@@ -406,7 +407,7 @@ function normalizeVehicleIdentifier(value?: string): VehicleIdentifier {
 }
 
 export function CommissioningWidget({ source, vehicleSource, todayReference, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle,
-  vehicleIdentifierReference, unfinishedOnlyReference, onVehicleIdentifierChange, onUnfinishedOnlyChange }: WidgetProps) {
+  vehicleIdentifierReference, unfinishedOnlyReference, onVehicleIdentifierChange, onUnfinishedOnlyChange, onCommissioningSaved }: WidgetProps) {
   const [drafts, setDrafts] = useState(new Map<string, DateDraft>());
   const [commentDrafts, setCommentDrafts] = useState(new Map<string, CommentDraft>());
   const [editorRow, setEditorRow] = useState<CommissioningRow>();
@@ -738,9 +739,13 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
     setSaving(true);
     setSaveFeedback(undefined);
     setSaveProgress({ completed: 0, total: operations.length });
+    let persistedChanges = false;
     try {
       const result = await saveCommissioningChanges(operations,
-        parameters => client(updateVehicleCommissioning).applyAction(parameters, { $returnEdits: true }),
+        async parameters => {
+          const edits = await client(updateVehicleCommissioning).applyAction(parameters, { $returnEdits: true });
+          if (edits.editedObjectTypes.length > 0) persistedChanges = true;
+        },
         completed => setSaveProgress({ completed, total: operations.length }));
       const savedProjects = new Map(result.succeeded.filter(item => item.kind === "project").map(item => [item.row.key, item.row]));
       const savedComments = new Map(result.succeeded.filter(item => item.kind === "comment").map(item => [item.row.vehicleKey, item.parameters.historic ?? null]));
@@ -774,6 +779,7 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
       savingLock.current = false;
       setSaving(false);
     }
+    if (persistedChanges) onCommissioningSaved?.();
   }
 
   function closeCharacteristics() {
@@ -1136,6 +1142,7 @@ function ConnectedCommissioning() {
       unfinishedOnlyReference={values.unfinishedOnly}
       onVehicleIdentifierChange={value => emitEvent("vehicleIdentifierChanged", { parameterUpdates: { vehicleIdentifier: value } })}
       onUnfinishedOnlyChange={value => emitEvent("unfinishedOnlyChanged", { parameterUpdates: { unfinishedOnly: value } })}
+      onCommissioningSaved={() => emitEvent("commissioningSaved", { parameterUpdates: {} })}
       onOpenVehicle={row => emitEvent("openVehicleProject", {
         parameterUpdates: {
           selectedVehicleKey: row.vehicleKey, selectedProjectKey: row.key,
