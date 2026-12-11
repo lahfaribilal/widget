@@ -372,6 +372,14 @@ test("each widget event updates the matching declared array parameter", () => {
     assert.deepEqual(event.update.parameterUpdates[parameterIds[0]], [field]);
   }
   assert.equal(new Set(events.map(event => event.name)).size, SHARED_FILTER_FIELDS.length);
+  assert.deepEqual(
+    Object.keys(config.parameters).filter(id => config.parameters[id].type === "array").sort(),
+    ["selectedProjects", "selectedStatuses", "selectedVehicleIds", "selectedContremarques", "selectedVins",
+      "selectedSteps", "selectedDrivetrains", "selectedEnergies", "selectedSilhs", "selectedUsageTypes"].sort(),
+  );
+  assert.deepEqual(Object.keys(config.events).sort(), [
+    ...events.map(event => event.name), "commissioningSaved", "vehicleIdentifierChanged", "unfinishedOnlyChanged", "openVehicleProject",
+  ].sort());
 });
 
 test("shared selections preserve server pagination and local reset clears every shared field", async () => {

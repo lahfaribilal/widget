@@ -1105,9 +1105,7 @@ function ConnectedCommissioning() {
     projects: values.selectedProjects, statuses: values.selectedStatuses,
     vehicleId: values.selectedVehicleIds, contremarque: values.selectedContremarques, vin: values.selectedVins,
     step: values.selectedSteps, drivetrain: values.selectedDrivetrains, energy: values.selectedEnergies,
-    silh: values.selectedSilhs, usageType: values.selectedUsageTypes, powertrain: values.selectedPowertrains,
-    aee: values.selectedAees, program: values.selectedPrograms, plateform: values.selectedPlatforms,
-    regulation: values.selectedRegulations,
+    silh: values.selectedSilhs, usageType: values.selectedUsageTypes,
   } : undefined;
 
   function updateSharedFilter(field: SharedFilterField, selected: string[]) {
@@ -1122,11 +1120,6 @@ function ConnectedCommissioning() {
       case "energy": emitEvent("energiesChanged", { parameterUpdates: { selectedEnergies: selected } }); break;
       case "silh": emitEvent("silhsChanged", { parameterUpdates: { selectedSilhs: selected } }); break;
       case "usageType": emitEvent("usageTypesChanged", { parameterUpdates: { selectedUsageTypes: selected } }); break;
-      case "powertrain": emitEvent("powertrainsChanged", { parameterUpdates: { selectedPowertrains: selected } }); break;
-      case "aee": emitEvent("aeesChanged", { parameterUpdates: { selectedAees: selected } }); break;
-      case "program": emitEvent("programsChanged", { parameterUpdates: { selectedPrograms: selected } }); break;
-      case "plateform": emitEvent("platformsChanged", { parameterUpdates: { selectedPlatforms: selected } }); break;
-      case "regulation": emitEvent("regulationsChanged", { parameterUpdates: { selectedRegulations: selected } }); break;
     }
   }
 

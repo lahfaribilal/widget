@@ -187,7 +187,9 @@ export const EMPTY_FILTERS: PopulationFilters = {
   search: "", projects: [], statuses: [], unfinishedOnly: false, characteristics: {},
 };
 
-export const SHARED_FILTER_FIELDS = ["projects", "statuses", ...CHARACTERISTIC_FIELDS] as const;
+export const SHARED_FILTER_FIELDS = [
+  "projects", "statuses", "vehicleId", "contremarque", "vin", "usageType", "energy", "silh", "step", "drivetrain",
+] as const;
 export type SharedFilterField = typeof SHARED_FILTER_FIELDS[number];
 export type SharedFilters = Partial<Record<SharedFilterField, string[]>>;
 
