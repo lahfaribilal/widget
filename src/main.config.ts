@@ -1,4 +1,3 @@
-import { VehicleManagementByProjectTable1 } from "@custom-widget/sdk";
 import { defineConfig } from "@osdk/widget.client";
 
 export default defineConfig({
@@ -17,16 +16,8 @@ export default defineConfig({
     selectedEnergies: { displayName: "Shared Energies", type: "array", subType: "string" },
     selectedSilhs: { displayName: "Shared Silhouettes", type: "array", subType: "string" },
     selectedUsageTypes: { displayName: "Shared Usage Types", type: "array", subType: "string" },
-    population: {
-      displayName: "Vehicle-project population",
-      type: "objectSet",
-      allowedType: VehicleManagementByProjectTable1,
-    },
-    today: { displayName: "Today reference (YYYY-MM-DD)", type: "string" },
     vehicleIdentifier: { displayName: "Vehicle identifier preference", type: "string" },
     unfinishedOnly: { displayName: "Only unfinished commissioning preference", type: "boolean" },
-    selectedVehicleKey: { displayName: "Selected vehicle key", type: "string" },
-    selectedProjectKey: { displayName: "Selected vehicle-project key", type: "string" },
     selectedProjectName: { displayName: "Software configuration project name", type: "string" },
     selectedVin: { displayName: "Software configuration VIN", type: "string" },
   },
@@ -46,7 +37,7 @@ export default defineConfig({
     usageTypesChanged: { displayName: "Shared Usage Types changed", parameterUpdateIds: ["selectedUsageTypes"] },
     openVehicleProject: {
       displayName: "Open Vehicle Project",
-      parameterUpdateIds: ["selectedVehicleKey", "selectedProjectKey", "selectedProjectName", "selectedVin"],
+      parameterUpdateIds: ["selectedProjectName", "selectedVin"],
     },
   },
 });

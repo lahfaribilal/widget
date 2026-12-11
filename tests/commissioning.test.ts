@@ -338,7 +338,7 @@ test("view preference events update their declared String and Boolean parameters
   const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
   const configSource = readFileSync(new URL("../src/main.config.ts", import.meta.url), "utf8")
     .replace(/^import .*;\r?$/gm, "").replace("export default defineConfig(", "return defineConfig(");
-  const config = new Function("defineConfig", "VehicleManagementByProjectTable1", configSource)((value: unknown) => value, {});
+  const config = new Function("defineConfig", configSource)((value: unknown) => value);
   for (const [prop, parameter, value, type] of [
     ["onVehicleIdentifierChange", "vehicleIdentifier", "vin", "string"],
     ["onUnfinishedOnlyChange", "unfinishedOnly", false, "boolean"],
@@ -355,12 +355,12 @@ test("view preference events update their declared String and Boolean parameters
 test("each widget event updates the matching declared array parameter", () => {
   const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const handler = source.slice(source.indexOf("  function updateSharedFilter("), source.indexOf("\n\n  return (\n    <CommissioningWidget"));
-  const events: Array<{ name: string; update: { parameterUpdates: Record<string, string[]> } }> = [];
+  const events: Array<{ name: string; update: { parameterUpdates: Record<string, string | string[]> } }> = [];
   const emit = new Function("emitEvent", stripTypeScriptTypes(handler) + "\nreturn updateSharedFilter;")(
-    (name: string, update: { parameterUpdates: Record<string, string[]> }) => events.push({ name, update }));
+    (name: string, update: { parameterUpdates: Record<string, string | string[]> }) => events.push({ name, update }));
   const configSource = readFileSync(new URL("../src/main.config.ts", import.meta.url), "utf8")
     .replace(/^import .*;\r?$/gm, "").replace("export default defineConfig(", "return defineConfig(");
-  const config = new Function("defineConfig", "VehicleManagementByProjectTable1", configSource)((value: unknown) => value, {});
+  const config = new Function("defineConfig", configSource)((value: unknown) => value);
   for (const field of SHARED_FILTER_FIELDS) {
     emit(field, [field]);
     const event = events.at(-1)!;
@@ -373,13 +373,22 @@ test("each widget event updates the matching declared array parameter", () => {
   }
   assert.equal(new Set(events.map(event => event.name)).size, SHARED_FILTER_FIELDS.length);
   assert.deepEqual(
-    Object.keys(config.parameters).filter(id => config.parameters[id].type === "array").sort(),
+    Object.keys(config.parameters).sort(),
     ["selectedProjects", "selectedStatuses", "selectedVehicleIds", "selectedContremarques", "selectedVins",
-      "selectedSteps", "selectedDrivetrains", "selectedEnergies", "selectedSilhs", "selectedUsageTypes"].sort(),
+      "selectedSteps", "selectedDrivetrains", "selectedEnergies", "selectedSilhs", "selectedUsageTypes",
+      "vehicleIdentifier", "unfinishedOnly", "selectedProjectName", "selectedVin"].sort(),
   );
   assert.deepEqual(Object.keys(config.events).sort(), [
     ...events.map(event => event.name), "commissioningSaved", "vehicleIdentifierChanged", "unfinishedOnlyChanged", "openVehicleProject",
   ].sort());
+  const openVehicle = source.match(/onOpenVehicle=\{(row => emitEvent\("openVehicleProject", \{[\s\S]*?\}\))\}/)![1];
+  const navigate = new Function("emitEvent", `return ${openVehicle};`)(
+    (name: string, update: { parameterUpdates: Record<string, string | string[]> }) => events.push({ name, update }));
+  navigate({ project: "ADAS", vin: "VIN-1" });
+  assert.deepEqual(config.events.openVehicleProject.parameterUpdateIds, ["selectedProjectName", "selectedVin"]);
+  assert.deepEqual(events.at(-1), {
+    name: "openVehicleProject", update: { parameterUpdates: { selectedProjectName: "ADAS", selectedVin: "VIN-1" } },
+  });
 });
 
 test("shared selections preserve server pagination and local reset clears every shared field", async () => {

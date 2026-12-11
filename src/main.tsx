@@ -23,7 +23,6 @@ import "./widget.css";
 interface WidgetProps {
   source?: PopulationSource;
   vehicleSource?: VehicleSource;
-  todayReference?: string;
   hostError?: string;
   sharedFilters?: SharedFilters;
   vehicleIdentifierReference?: string;
@@ -406,7 +405,7 @@ function normalizeVehicleIdentifier(value?: string): VehicleIdentifier {
   return value && Object.prototype.hasOwnProperty.call(IDENTIFIER_LABELS, value) ? value as VehicleIdentifier : "title_";
 }
 
-export function CommissioningWidget({ source, vehicleSource, todayReference, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle,
+export function CommissioningWidget({ source, vehicleSource, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle,
   vehicleIdentifierReference, unfinishedOnlyReference, onVehicleIdentifierChange, onUnfinishedOnlyChange, onCommissioningSaved }: WidgetProps) {
   const [drafts, setDrafts] = useState(new Map<string, DateDraft>());
   const [commentDrafts, setCommentDrafts] = useState(new Map<string, CommentDraft>());
@@ -488,10 +487,8 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
   const [expanded, setExpanded] = useState(new Set<string>());
   const [reviewingDrafts, setReviewingDrafts] = useState(false);
   const [draftPage, setDraftPage] = useState(0);
-  const [browserToday, setBrowserToday] = useState(localToday);
+  const [today, setToday] = useState(localToday);
   const root = useRef<HTMLDivElement>(null);
-  const today = todayReference?.trim() || browserToday;
-  const validToday = dayNumber(today) !== null;
 
   useEffect(() => { if (editorRow) editorClose.current?.focus(); }, [editorRow]);
 
@@ -524,7 +521,7 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
   }, [editorVehicleKey, vehicleSource, commentRetry]);
 
   useEffect(() => {
-    const interval = window.setInterval(() => setBrowserToday(localToday()), 60_000);
+    const interval = window.setInterval(() => setToday(localToday()), 60_000);
     return () => window.clearInterval(interval);
   }, []);
 
@@ -661,7 +658,7 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
     statusCount ? `${statusCount} ${statusCount === 1 ? "status or percentage edit" : "status or percentage edits"}` : "",
     commentDrafts.size ? `${commentDrafts.size} shared ${commentDrafts.size === 1 ? "comment" : "comments"}` : "",
   ].filter(Boolean).join(" · ");
-  const invalidDrafts = validToday ? [...drafts.values()].filter(draft => Object.keys(validateProjectDraft(draft, today)).length).length : drafts.size;
+  const invalidDrafts = [...drafts.values()].filter(draft => Object.keys(validateProjectDraft(draft, today)).length).length;
   const loading = filtersPending || !currentPage || pageState.phase === "loading" || pageState.phase === "waiting";
   const failure = hostError || (currentPage && !filtersPending ? pageState.error : "");
   const currentOptions = optionsState.source === source && optionsState.projectsKey === projectsKey;
@@ -732,7 +729,7 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
   }
 
   async function saveChanges() {
-    if (savingLock.current || invalidDrafts || !validToday) return;
+    if (savingLock.current || invalidDrafts) return;
     const operations = buildSaveOperations(drafts, commentDrafts);
     if (!operations.length) return;
     savingLock.current = true;
@@ -804,7 +801,7 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
             <h1>Commissioning overview</h1>
             <p className="heading-description">Compare Theory and Real dates. Assess delays. Edit dates and project statuses across your population.</p>
           </div>
-          <div className="assessment-date"><i className="calendar-mark" aria-hidden="true" /><div><span>Assessment date</span><strong>{validToday ? formatDate(today) : today}</strong></div></div>
+          <div className="assessment-date"><i className="calendar-mark" aria-hidden="true" /><div><span>Assessment date</span><strong>{formatDate(today)}</strong></div></div>
         </header>
 
         <section className="population-filters" aria-label="Population filters">
@@ -942,8 +939,7 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
               <th scope="col" className="duration-heading">Duration <span>calendar days</span></th>
             </tr></thead>
             <tbody>
-              {!validToday ? <tr><td colSpan={8} className="table-state"><strong>Invalid Today reference</strong><p>Set the Today parameter to a valid YYYY-MM-DD calendar date.</p></td></tr>
-                : failure && !reviewingDrafts ? <tr><td colSpan={8} className="table-state error-state"><strong>Unable to load this page</strong><p>{failure}</p><button type="button" className="outline-button" onClick={reloadResults}>Reload results</button></td></tr>
+              {failure && !reviewingDrafts ? <tr><td colSpan={8} className="table-state error-state"><strong>Unable to load this page</strong><p>{failure}</p><button type="button" className="outline-button" onClick={reloadResults}>Reload results</button></td></tr>
                 : loading && !reviewingDrafts ? <tr><td colSpan={8} className="table-state"><span className="loading-indicator" aria-hidden="true" /><strong role="status">{source ? "Loading vehicle-project records" : "Waiting for Workshop parameters"}</strong><p>Loading up to {PAGE_SIZE} records for this page</p></td></tr>
                 : !visible.length ? <tr><td colSpan={8} className="table-state"><strong>{reviewingDrafts ? "No modified follow-ups" : "No follow-ups in this view"}</strong>
                   <p>{reviewingDrafts ? "All drafts in this view have been cleared." : pageState.nextPageToken ? "Continue to the next page to view more results." : hasFilters ? "Adjust the population filters to broaden your results." : "No vehicle-project associations were returned for this population."}</p></td></tr>
@@ -1080,7 +1076,7 @@ export function CommissioningWidget({ source, vehicleSource, todayReference, hos
             {hiddenDrafts > 0 && !reviewingDrafts && <button type="button" className="text-button" onClick={reviewDrafts}>{hiddenDrafts} modified {hiddenDrafts === 1 ? "follow-up hidden" : "follow-ups hidden"} · Review drafts</button>}
             {invalidDrafts > 0 && <span className="draft-validation" role="alert">Correct dates or required percentages in {invalidDrafts} modified {invalidDrafts === 1 ? "record" : "records"}.</span>}
           </div>
-          <div className="draft-actions"><button type="button" className="outline-button" onClick={resetAll}>Reset changes</button><button type="button" className="primary-button" disabled={saving || invalidDrafts > 0 || !validToday} onClick={() => void saveChanges()}>{saving ? "Saving…" : "Save changes"}</button></div>
+          <div className="draft-actions"><button type="button" className="outline-button" onClick={resetAll}>Reset changes</button><button type="button" className="primary-button" disabled={saving || invalidDrafts > 0} onClick={() => void saveChanges()}>{saving ? "Saving…" : "Save changes"}</button></div>
         </section>}
         </div>
         </fieldset>
@@ -1095,11 +1091,9 @@ const useWidgetContext = useFoundryWidgetContext.withTypes<typeof MainConfig>();
 
 function ConnectedCommissioning() {
   const { parameters, emitEvent } = useWidgetContext();
-  const population = parameters.values.population?.objectSet;
   const ready = parameters.state === "loaded" || parameters.state === "reloading";
   const vehicleSource = useMemo(() => client(VmVehicleManagementMain), []);
   const associationSource = useMemo(() => client(VehicleManagementByProjectTable1), []);
-  const source = ready ? population ?? associationSource : undefined;
   const values = parameters.values;
   const sharedFilters: SharedFilters | undefined = ready ? {
     projects: values.selectedProjects, statuses: values.selectedStatuses,
@@ -1125,9 +1119,8 @@ function ConnectedCommissioning() {
 
   return (
     <CommissioningWidget
-      source={source}
+      source={ready ? associationSource : undefined}
       vehicleSource={vehicleSource}
-      todayReference={parameters.values.today}
       hostError={parameters.state === "failed" ? "Workshop parameters could not be loaded. Check the widget bindings." : undefined}
       sharedFilters={sharedFilters}
       onSharedFilterChange={updateSharedFilter}
@@ -1137,10 +1130,7 @@ function ConnectedCommissioning() {
       onUnfinishedOnlyChange={value => emitEvent("unfinishedOnlyChanged", { parameterUpdates: { unfinishedOnly: value } })}
       onCommissioningSaved={() => emitEvent("commissioningSaved", { parameterUpdates: {} })}
       onOpenVehicle={row => emitEvent("openVehicleProject", {
-        parameterUpdates: {
-          selectedVehicleKey: row.vehicleKey, selectedProjectKey: row.key,
-          selectedProjectName: row.project, selectedVin: row.vin,
-        },
+        parameterUpdates: { selectedProjectName: row.project, selectedVin: row.vin },
       })}
     />
   );
