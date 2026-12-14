@@ -337,7 +337,7 @@ export function consolidateStatusHistory(history: readonly StatusHistoryRecord[]
     const end = boundaries[index + 1]!;
     const source = intervals.find(interval => interval.start <= start && interval.end >= end);
     if (!source) continue;
-    const previous = segments.at(-1);
+    const previous = segments[segments.length - 1];
     if (previous && previousSource === source && previous.end === start) previous.end = end;
     else segments.push({ ...source, start, end });
     previousSource = source;
