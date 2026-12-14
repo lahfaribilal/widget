@@ -11,3 +11,17 @@ Publish `updateCommissioning` for a new Action without changing the legacy metho
 Only `project` and `changedFields` are required. `currentUser` is optional, matching legacy; when supplied it is copied into the new history records.
 
 Run isolated logic tests from the widget repository with `node --test utils/commissioning-update.test.mjs`. These substitute Foundry dependencies; actual generated types and Action settings must be checked in Foundry.
+
+## Add projected status
+
+Copy `add-projected-status.ts` into the Foundry functions repository and expose the class from `src/index.ts`:
+
+```typescript
+export { VehicleManagementFunctions } from "./add-projected-status";
+```
+
+Bind a new **Add projected status** Action to `addProjectedStatus`. Require `project`, `status`, `startDate`, and `endDate`. Keep `operational` and `currentUser` optional. The status value uses the existing `newStatus` catalogue spelling, and the function enforces the percentage for Functional Partial. Use the existing Vehicle Management permissions and Action snapshot isolation. The write to the association's modification timestamp gives simultaneous adds for one association a common conflict target.
+
+The expected Foundry preview shows the new projection and its linked Gantt entry, plus the association timestamp update. Check a one-day projection, one with a shared boundary that must fail, and one that overlays a recorded status. The source events and current status are preserved. Verify the new entry in any backend consolidation/reporting consumer before release. The existing current-status Action can close an active projection, so also verify that sequence before enabling both flows together.
+
+Run the isolated checks with `node --test utils/add-projected-status.test.mjs`.
