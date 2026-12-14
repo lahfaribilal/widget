@@ -14,10 +14,10 @@ Run isolated logic tests from the widget repository with `node --test utils/comm
 
 ## Add projected status
 
-Copy `add-projected-status.ts` into the Foundry functions repository and expose the class from `src/index.ts`:
+Copy `vehicle-management-functions.ts` into the Foundry functions repository and expose the class from `src/index.ts`:
 
 ```typescript
-export { VehicleManagementFunctions } from "./add-projected-status";
+export { VehicleManagementFunctions } from "./vehicle-management-functions";
 ```
 
 Bind a new **Add projected status** Action to `addProjectedStatus`. Require `project`, `status`, `startDate`, and `endDate`. Keep `operational` and `currentUser` optional. The status value uses the existing `newStatus` catalogue spelling, and the function enforces the percentage for Functional Partial. Use the existing Vehicle Management permissions and Action snapshot isolation. The write to the association's modification timestamp gives simultaneous adds for one association a common conflict target.

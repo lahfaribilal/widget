@@ -4,7 +4,7 @@ import { stripTypeScriptTypes } from "node:module";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 
-const source = stripTypeScriptTypes(readFileSync(new URL("./add-projected-status.ts", import.meta.url), "utf8")
+const source = stripTypeScriptTypes(readFileSync(new URL("./vehicle-management-functions.ts", import.meta.url), "utf8")
   .replace(/^import[\s\S]*?from "@foundry\/[^"\n]+";\r?\n/gm, "")
   .replace(/@Edits\([^\n]+\)\r?\n/g, "")
   .replace(/@OntologyEditFunction\(\)\r?\n/g, "")

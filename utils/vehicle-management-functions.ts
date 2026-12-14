@@ -6,14 +6,6 @@ import {
   Objects, VehicleManagementByProjectTable1, VmVehicleProjectionByProject, VmVehiclesProjectHistorization,
 } from "@foundry/ontology-api";
 
-const PROJECTION_SOURCE = "Timeline_view Projection";
-const OPERATIONAL_VALUES = ["25%", "50%", "75%"];
-
-function calendarDay(date?: LocalDate, legacyTime?: Timestamp): number | undefined {
-  if (date) return date.toJsDate().getTime();
-  return legacyTime?.toJsDate().setUTCHours(0, 0, 0, 0);
-}
-
 export class VehicleManagementFunctions {
   @Edits(VehicleManagementByProjectTable1, VmVehicleProjectionByProject, VmVehiclesProjectHistorization)
   @OntologyEditFunction()
@@ -25,6 +17,14 @@ export class VehicleManagementFunctions {
     operational?: string,
     currentUser?: string,
   ): Promise<void> {
+    const PROJECTION_SOURCE = "Timeline_view Projection";
+    const OPERATIONAL_VALUES = ["25%", "50%", "75%"];
+
+    function calendarDay(date?: LocalDate, legacyTime?: Timestamp): number | undefined {
+      if (date) return date.toJsDate().getTime();
+      return legacyTime?.toJsDate().setUTCHours(0, 0, 0, 0);
+    }
+
     const projectKey = project.pk;
     const vehicleKey = project.pkLink;
     const projectName = project.projectConecned;
