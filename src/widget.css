@@ -327,7 +327,7 @@ html, body, #root { margin: 0; height: 100%; }
 
 .timeline-detail { padding: 10px 14px 12px; }
 .timeline-panel { padding: 12px 15px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--paper); }
-.timeline-heading { display: flex; justify-content: space-between; align-items: baseline; flex-wrap: wrap; gap: 3px 14px; }
+.timeline-heading { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px 14px; }
 .timeline-heading > div { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 9px; min-width: 0; overflow-wrap: anywhere; }
 .timeline-heading h3 { margin: 0; font-size: 15px; line-height: 1.25; }
 .timeline-heading .project-label { margin: 0; }
@@ -365,6 +365,24 @@ html, body, #root { margin: 0; height: 100%; }
 :is(.timeline-segment, .timeline-swatch).projected {
   background-image: repeating-linear-gradient(-45deg, transparent 0 4px, color-mix(in srgb, var(--status-ink) 26%, transparent) 4px 6px);
 }
+.timeline-short-marker {
+  position: absolute; top: 50%; transform: translate(-50%, -50%); z-index: 2;
+  display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+  min-height: 28px; padding: 0 3px; border: 1px solid var(--line-strong, var(--line)); border-radius: 5px;
+  color: var(--ink); background: var(--paper); font-size: 11px; font-weight: 700;
+}
+.timeline-short-marker:is(:hover, [aria-expanded="true"]) { border-color: var(--accent); background: var(--accent-soft); }
+.timeline-marker-swatch { width: 4px; height: 12px; flex: none; border-radius: 1px; background: var(--status-ink); }
+.timeline-marker-swatch.projected {
+  border: 1px solid var(--status-ink);
+  background: repeating-linear-gradient(-45deg, var(--status-fill) 0 2px, var(--status-ink) 2px 3px);
+}
+.timeline-marker-details {
+  margin-top: 9px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--app); color: var(--secondary); font-size: 12px;
+}
+.timeline-marker-details ol { margin: 0; padding-left: 20px; overflow-wrap: anywhere; }
+.timeline-marker-details strong { color: var(--ink); }
 .timeline-legend, .timeline-periods { display: flex; flex-wrap: wrap; gap: 6px 12px; margin: 10px 0 0; font-size: 11px; color: var(--secondary); }
 .timeline-legend > span, .timeline-periods > li { display: flex; align-items: center; gap: 5px; }
 .timeline-periods { padding: 0; list-style: none; gap: 6px; }
@@ -372,6 +390,29 @@ html, body, #root { margin: 0; height: 100%; }
 .timeline-periods strong { color: var(--status-ink); }
 .timeline-swatch { width: 11px; height: 11px; flex: none; }
 .timeline-message { margin: 9px 0 0; color: var(--secondary); font-size: 12px; }
+.timeline-segment.draft-status { outline: 1px dashed var(--accent-hover); outline-offset: -2px; }
+.timeline-draft-caption { margin-inline-start: 4px; padding: 1px 5px; border-radius: 3px; color: var(--accent-hover); background: var(--accent-soft); font-weight: 650; }
+.projection-dialog {
+  width: min(480px, calc(100% - 28px)); max-height: calc(100dvh - 28px); padding: 0;
+  color: var(--ink); background: var(--paper); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow);
+}
+.projection-dialog::backdrop { background: rgb(20 42 52 / .48); }
+.projection-dialog header { padding: 16px 20px 12px; background: var(--accent-soft); border-bottom: 1px solid var(--line); }
+.projection-dialog h3 { margin: 0; font-size: 19px; }
+.projection-dialog header p { margin: 3px 0 0; color: var(--secondary); font-size: 12px; overflow-wrap: anywhere; }
+.projection-form { padding: 16px 20px; }
+.projection-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.projection-fields label { display: grid; gap: 4px; min-width: 0; font-size: 13px; font-weight: 650; }
+.projection-wide-field { grid-column: 1 / -1; }
+.projection-fields :is(input, select) {
+  width: 100%; min-width: 0; padding: 7px 8px; border: 1px solid #91aea7;
+  border-radius: 5px; background: var(--paper); color: var(--ink); font: inherit;
+}
+.projection-fields [aria-invalid="true"] { border-color: var(--red); }
+.projection-note, .projection-error { margin: 12px 0 0; font-size: 12px; }
+.projection-note { color: var(--secondary); }
+.projection-error { color: var(--red); font-weight: 650; }
+.projection-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
 
 
 .commissioning-table .table-state { padding: 24px; text-align: center; }

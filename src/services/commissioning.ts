@@ -165,11 +165,30 @@ export interface CommissioningUpdate {
   historic?: string;
 }
 
-export interface SaveOperation {
+interface CommissioningSaveOperation {
   kind: "project" | "comment";
   row: CommissioningRow;
   parameters: CommissioningUpdate;
 }
+
+export interface ProjectionFields {
+  status: string;
+  startDate: string;
+  endDate: string;
+  operational: string;
+}
+
+export interface ProjectionDraft extends ProjectionFields {
+  id: number;
+  row: CommissioningRow;
+}
+
+export type SaveOperation = CommissioningSaveOperation | {
+  kind: "projection";
+  id: number;
+  row: CommissioningRow;
+  parameters: ProjectionFields & { project: string; currentUser: string };
+};
 
 export interface SaveFailure {
   operation: SaveOperation;
@@ -244,6 +263,8 @@ const PROJECTED_HISTORY = "Timeline_view Projection";
 
 export interface StatusHistoryRecord {
   status?: string | null;
+  operational?: string | null;
+  draft?: boolean;
   hitorizationSource?: string | null;
   statusStartTime?: string | null;
   statusEndTime?: string | null;
@@ -264,7 +285,7 @@ export async function loadStatusHistory(source: StatusHistorySource, projectKey:
   do {
     signal.throwIfAborted();
     const page = await history.fetchPage({
-      $select: ["status", "hitorizationSource", "statusStartTime", "statusEndTime", "startDateProjection", "endDateProjection"],
+      $select: ["status", "operational", "hitorizationSource", "statusStartTime", "statusEndTime", "startDateProjection", "endDateProjection"],
       $pageSize: PAGE_SIZE, $nextPageToken: cursor, $snapshot: true,
     });
     signal.throwIfAborted();
@@ -281,6 +302,39 @@ interface StatusSegment {
   end: number;
   status: string;
   projected: boolean;
+  operational?: string;
+  draft?: boolean;
+}
+
+export const STATUS_MARKER_WIDTH = 40;
+
+export function layoutStatusSegments(segments: readonly StatusSegment[], start: number, span: number, pixels: number) {
+  const bars: StatusSegment[] = [];
+  const markers: { left: number; segments: StatusSegment[] }[] = [];
+  if (pixels <= 0) return { bars: [...segments], markers };
+
+  const halfMarker = Math.min(STATUS_MARKER_WIDTH / 2, pixels / 2);
+  for (const segment of segments) {
+    if ((segment.end - segment.start) / span * pixels >= 8) {
+      bars.push(segment);
+      continue;
+    }
+    const center = ((segment.start + segment.end) / 2 - start) / span * pixels;
+    const left = Math.max(halfMarker, Math.min(pixels - halfMarker, center));
+    const previous = markers[markers.length - 1];
+    if (previous && left - previous.left < STATUS_MARKER_WIDTH + 4) previous.segments.push(segment);
+    else markers.push({ left, segments: [segment] });
+  }
+  return { bars, markers };
+}
+
+export function statusBoundaryDate(day: number): Date {
+  const dateDay = Math.floor(day);
+  const midnight = new Date(dateFromDay(dateDay) + "T00:00:00");
+  const nextMidnight = new Date(midnight);
+  nextMidnight.setDate(nextMidnight.getDate() + 1);
+  // Match the local-day fraction used by timestampDay, including DST transitions.
+  return new Date(midnight.getTime() + Math.round((day - dateDay) * (nextMidnight.getTime() - midnight.getTime())));
 }
 
 function timestampDay(value: string | null | undefined): number | null {
@@ -296,6 +350,43 @@ function timestampDay(value: string | null | undefined): number | null {
   return day + (time.getTime() - midnight.getTime()) / (nextMidnight.getTime() - midnight.getTime());
 }
 
+function projectionDays(record: StatusHistoryRecord) {
+  const start = dayNumber(record.startDateProjection) ?? timestampDay(record.statusStartTime);
+  const end = dayNumber(record.endDateProjection) ?? timestampDay(record.statusEndTime);
+  return start === null || end === null ? null : { start: Math.floor(start), end: Math.floor(end) + 1 };
+}
+
+export function previewProjection(draft: ProjectionFields): StatusHistoryRecord {
+  return {
+    status: draft.status, operational: draft.operational, startDateProjection: draft.startDate,
+    endDateProjection: draft.endDate, hitorizationSource: PROJECTED_HISTORY, draft: true,
+  };
+}
+
+export function validateProjection(fields: ProjectionFields, history: readonly StatusHistoryRecord[]):
+  { field: keyof ProjectionFields; message: string } | undefined {
+  if (!STATUS_ORDER.some(status => status === fields.status)) return { field: "status", message: "Select a projected status." };
+  const start = dayNumber(fields.startDate);
+  const end = dayNumber(fields.endDate);
+  if (start === null) return { field: "startDate", message: "Enter a start date." };
+  if (end === null) return { field: "endDate", message: "Enter an end date." };
+  if (end < start) return { field: "endDate", message: "End date must be on or after start date." };
+  if (isFunctionalPartial(fields.status) && !OPERATIONAL_VALUES.some(value => value === fields.operational)) {
+    return { field: "operational", message: "Select % Operational for Functional Partial." };
+  }
+  for (const record of history) {
+    if (record.hitorizationSource !== PROJECTED_HISTORY) continue;
+    const range = projectionDays(record);
+    if (!range || range.end <= range.start) {
+      return { field: "startDate", message: "An existing projection has missing or invalid dates." };
+    }
+    if (start < range.end && range.start <= end) {
+      const status = normalizeStatus(record.status || "projected status");
+      return { field: "startDate", message: `Overlaps ${status} (${formatDate(dateFromDay(range.start))} – ${formatDate(dateFromDay(range.end - 1))}). Choose different dates.` };
+    }
+  }
+}
+
 export function consolidateStatusHistory(history: readonly StatusHistoryRecord[], dates: CommissioningDates, today: string): StatusSegment[] {
   const actualStart = dayNumber(dates.comInReal);
   const todayDay = dayNumber(today);
@@ -306,23 +397,25 @@ export function consolidateStatusHistory(history: readonly StatusHistoryRecord[]
     const status = record.status?.trim();
     if (!status) continue;
     const projected = record.hitorizationSource === PROJECTED_HISTORY;
-    const fromTime = timestampDay(record.statusStartTime);
-    const toTime = timestampDay(record.statusEndTime);
     let start: number;
     let end: number;
     if (projected) {
-      const first = dayNumber(record.startDateProjection) ?? (fromTime === null ? null : Math.floor(fromTime));
-      const last = dayNumber(record.endDateProjection) ?? (toTime === null ? null : Math.floor(toTime));
-      if (first === null || last === null) continue;
-      start = first;
-      end = last + 1;
+      const range = projectionDays(record);
+      if (!range) continue;
+      ({ start, end } = range);
     } else {
+      const fromTime = timestampDay(record.statusStartTime);
+      const toTime = timestampDay(record.statusEndTime);
       if (record.hitorizationSource !== RECORDED_HISTORY || actualStart === null || recordedEnd === null || fromTime === null) continue;
       if (record.statusEndTime && toTime === null) continue;
       start = Math.max(actualStart, fromTime);
       end = Math.min(recordedEnd, toTime ?? recordedEnd);
     }
-    if (start < end) intervals.push({ start, end, status: normalizeStatus(status), projected });
+    if (start < end) intervals.push({
+      start, end, status: normalizeStatus(status), projected,
+      ...(record.draft ? { draft: true } : {}),
+      ...(projected && record.operational ? { operational: record.operational } : {}),
+    });
   }
 
   // Visit each change in boundaries; projections win over recorded periods.
@@ -884,6 +977,7 @@ export async function loadVehicleComment(source: VehicleSource, vehicleKey: stri
 
 export function buildSaveOperations(
   projects: ReadonlyMap<string, DateDraft>, comments: ReadonlyMap<string, CommentDraft>,
+  projections: readonly ProjectionDraft[] = [],
 ): SaveOperation[] {
   const operations: SaveOperation[] = [];
   for (const draft of projects.values()) {
@@ -903,19 +997,27 @@ export function buildSaveOperations(
     if (draft.value !== null) parameters.historic = draft.value;
     operations.push({ kind: "comment", row: draft.row, parameters });
   }
+  // Save current-status edits first so they cannot close a newly added projection in this batch.
+  for (const { id, row, status, operational, startDate, endDate } of projections) {
+    operations.push({
+      kind: "projection", id, row,
+      parameters: { project: row.key, status, startDate, endDate,
+        operational: isFunctionalPartial(status) ? operational : "", currentUser: "" },
+    });
+  }
   return operations;
 }
 
 /** Serial execution also avoids concurrent edits to the same vehicle's status array. No automatic retries. */
 export async function saveCommissioningChanges(
-  operations: readonly SaveOperation[], apply: (parameters: CommissioningUpdate) => Promise<unknown>,
+  operations: readonly SaveOperation[], apply: (operation: SaveOperation) => Promise<unknown>,
   onProgress?: (completed: number) => void,
 ): Promise<{ succeeded: SaveOperation[]; failed: SaveFailure[] }> {
   const succeeded: SaveOperation[] = [];
   const failed: SaveFailure[] = [];
   for (const operation of operations) {
     try {
-      await apply(operation.parameters);
+      await apply(operation);
       succeeded.push(operation);
     } catch (error) {
       failed.push({ operation, message: error instanceof Error ? error.message : "The update could not be confirmed. Check Foundry before retrying." });

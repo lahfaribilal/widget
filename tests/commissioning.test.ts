@@ -14,6 +14,8 @@ import {
   buildSaveOperations, changedProjectFields, editCommentDraft, editStatusDraft,
   STATUS_ORDER, normalizeStatus, compareStatuses, expandStatusValues,
   consolidateStatusHistory, loadStatusHistory, type StatusHistoryRecord, type StatusHistorySource,
+  layoutStatusSegments, statusBoundaryDate,
+  previewProjection, validateProjection,
   loadVehicleComment, projectValues, saveCommissioningChanges, validateProjectDraft,
   type CommissioningDates, type CommissioningRow, type ProjectRecord, type PopulationCondition, type PopulationSource,
 } from "../src/services/commissioning.ts";
@@ -95,6 +97,80 @@ test("loads only one association's timeline sources and follows history page tok
     ],
   }]);
   assert.deepEqual(tokens, [undefined, "next"]);
+});
+
+test("timeline groups unreadably short periods while leaving readable bars at their real width", () => {
+  const segments = [
+    { start: 0, end: 0.1, status: "General Assembly", projected: false },
+    { start: 0.1, end: 0.2, status: "Functional Partial", projected: false },
+    { start: 15, end: 17, status: "Flying Test", projected: false },
+    { start: 99.8, end: 100, status: "Blocking Point", projected: true },
+  ];
+  const wide = layoutStatusSegments(segments, 0, 100, 1000);
+  assert.deepEqual(wide, {
+    bars: [segments[2]],
+    markers: [{ left: 20, segments: segments.slice(0, 2) }, { left: 980, segments: [segments[3]] }],
+  });
+  assert.deepEqual(layoutStatusSegments(segments, 0, 100, 300).bars, []);
+  assert.deepEqual(layoutStatusSegments(segments, 0, 100, 0), { bars: segments, markers: [] });
+  assert.deepEqual(layoutStatusSegments(segments, 0, 100, 10_000), { bars: segments, markers: [] });
+});
+
+test("timeline marker details recover the local time of a short recorded status", () => {
+  const time = "2026-12-03T09:07:23.457";
+  const [segment] = consolidateStatusHistory([
+    { status: "General Assembly", hitorizationSource: "TimeLine_View", statusStartTime: time },
+  ], dates({ comInReal: "2026-12-03" }), "2026-12-03");
+  assert.equal(statusBoundaryDate(segment!.start).getTime(), new Date(time).getTime());
+});
+
+test("projection drafts reject inclusive saved and draft overlaps but may overlay recorded status", () => {
+  const fields = { status: "Functional Partial", startDate: "2026-12-12", endDate: "2026-12-12", operational: "25%" };
+  const recorded = {
+    hitorizationSource: "TimeLine_View", status: "Commissioning Phase 2",
+    statusStartTime: "2026-12-11T00:00:00", statusEndTime: "2026-12-13T00:00:00",
+  };
+  const saved = {
+    hitorizationSource: "Timeline_view Projection", status: "Commissioning Phase 3",
+    startDateProjection: "2026-12-08", endDateProjection: "2026-12-11",
+  };
+  assert.equal(validateProjection(fields, [recorded, saved]), undefined);
+  assert.match(validateProjection({ ...fields, startDate: "2026-12-11" }, [saved])?.message ?? "", /Overlaps/);
+  assert.match(validateProjection(fields, [previewProjection(fields)])?.message ?? "", /Overlaps/);
+  assert.equal(validateProjection({ ...fields, operational: "100%" }, [])?.field, "operational");
+  assert.equal(validateProjection({ ...fields, endDate: "2026-12-10" }, [])?.field, "endDate");
+
+  const segments = consolidateStatusHistory([recorded, previewProjection(fields)],
+    dates({ comInReal: "2026-12-11" }), "2026-12-14");
+  assert.equal(segments.length, 2);
+  assert.equal(segments[0]?.end, dayNumber(fields.startDate));
+  assert.deepEqual(segments[1], {
+    start: dayNumber(fields.startDate), end: dayNumber("2026-12-13"),
+    status: fields.status, projected: true, draft: true, operational: "25%",
+  });
+});
+
+test("mixed save batches call projection creates after current status edits and track each failed draft separately", async () => {
+  const association = row("J4U");
+  const projects = editStatusDraft(new Map(), association, { status: "Flying Test" });
+  const operations = buildSaveOperations(projects, new Map(), [
+    { id: 1, row: association, status: "Functional Partial", startDate: "2026-12-12", endDate: "2026-12-12", operational: "75%" },
+    { id: 2, row: association, status: "Commissioning Phase 3", startDate: "2027-01-01", endDate: "2027-01-02", operational: "25%" },
+  ]);
+  const calls: string[] = [];
+  const result = await saveCommissioningChanges(operations, async operation => {
+    calls.push(operation.kind);
+    if (operation.kind !== "projection") return;
+    assert.equal(operation.parameters.project, association.key);
+    assert.equal(operation.parameters.currentUser, "");
+    assert.equal(operation.parameters.operational, operation.id === 1 ? "75%" : "");
+    if (operation.id === 2) throw new Error("Overlap with saved projection");
+  });
+  assert.deepEqual(calls, ["project", "projection", "projection"]);
+  assert.equal(result.succeeded[1]?.kind, "projection");
+  const failure = result.failed[0]?.operation;
+  assert.ok(failure?.kind === "projection");
+  assert.equal(failure.id, 2);
 });
 
 test("calendar durations exclude an inclusive day and remain stable across DST", () => {
@@ -553,7 +629,10 @@ test("save executor serializes shared-vehicle updates, reports partial failures 
   const operations = buildSaveOperations(projects, editCommentDraft(new Map(), a, "old", "new"));
   const called: string[] = [], progress: number[] = [];
   let inFlight = 0;
-  const result = await saveCommissioningChanges(operations, async parameters => {
+  const result = await saveCommissioningChanges(operations, async operation => {
+    assert.notEqual(operation.kind, "projection");
+    if (operation.kind === "projection") throw new Error("Unexpected projection");
+    const { parameters } = operation;
     assert.equal(inFlight++, 0);
     called.push(`${parameters.project}:${parameters.changedFields[0]}`);
     await Promise.resolve();

@@ -1,5 +1,8 @@
 import { createRoot } from "react-dom/client";
-import { updateVehicleCommissioning, VehicleManagementByProjectTable1, VmVehicleManagementMain, VmVehiclesProjectHistorization } from "@custom-widget/sdk";
+import {
+  modifyVmVehicleManagementByProject, updateVehicleCommissioning, VehicleManagementByProjectTable1,
+  VmVehicleManagementMain, VmVehiclesProjectHistorization,
+} from "@custom-widget/sdk";
 import { FoundryWidget, useFoundryWidgetContext } from "@osdk/widget.client-react";
 import MainConfig from "./main.config.js";
 import { client } from "./client.js";
@@ -8,6 +11,8 @@ import {
   DATE_LABELS, EMPTY_FILTERS, PAGE_SIZE, assessCommissioning, changedDates, dateFromDay,
   dayNumber, editDateDraft, formatDate, loadPopulationPage, loadPopulationOptions,
   consolidateStatusHistory, loadStatusHistory, type StatusHistoryRecord, type StatusHistorySource,
+  layoutStatusSegments, statusBoundaryDate, STATUS_MARKER_WIDTH,
+  previewProjection, validateProjection, type ProjectionDraft, type ProjectionFields,
   loadPopulationCounts, localToday, populationFilterKey, IDENTIFIER_LABELS, vehicleIdentifierText,
   CHARACTERISTIC_FIELDS, CHARACTERISTIC_LABELS, createCharacteristicOptionsLoader, type CharacteristicOptions,
   buildSaveOperations, changedProjectFields, editCommentDraft, editStatusDraft, isFunctionalPartial,
@@ -142,13 +147,113 @@ function DateCell({ field, value, changed, error, context, today, onChange }: {
   );
 }
 
-function Timeline({ row, dates, today, source }: {
+function ProjectionEditor({ context, history, onApply, onClose }: {
+  context: string;
+  history: readonly StatusHistoryRecord[];
+  onApply: (fields: ProjectionFields) => void;
+  onClose: () => void;
+}) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  const statusInput = useRef<HTMLSelectElement>(null);
+  const titleId = useId();
+  const errorId = useId();
+  const [fields, setFields] = useState<ProjectionFields>({ status: "", startDate: "", endDate: "", operational: "" });
+  const [error, setError] = useState<ReturnType<typeof validateProjection>>();
+  const partial = isFunctionalPartial(fields.status);
+  useEffect(() => {
+    const element = dialog.current;
+    if (!element) return;
+    const trigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    element.showModal();
+    statusInput.current?.focus();
+    return () => {
+      element.close();
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+    };
+  }, []);
+
+  function edit(field: keyof ProjectionFields, value: string) {
+    setFields(previous => ({ ...previous, [field]: value,
+      ...(field === "status" && !isFunctionalPartial(value) ? { operational: "" } : {}),
+    }));
+    setError(undefined);
+  }
+
+  return (
+    <dialog ref={dialog} className="projection-dialog" aria-labelledby={titleId}
+      onCancel={event => { event.preventDefault(); onClose(); }}>
+      <header><h3 id={titleId}>Add projected status</h3><p>{context}</p></header>
+      <form className="projection-form" noValidate onSubmit={event => {
+        event.preventDefault();
+        const issue = validateProjection(fields, history);
+        if (issue) {
+          setError(issue);
+          const control = event.currentTarget.elements.namedItem(issue.field);
+          if (control instanceof HTMLElement) control.focus();
+          return;
+        }
+        onApply(fields);
+      }}>
+        <div className="projection-fields">
+          <label className="projection-wide-field">Status
+            <select ref={statusInput} name="status" value={fields.status}
+              aria-invalid={error?.field === "status"} aria-describedby={error?.field === "status" ? errorId : undefined}
+              onChange={event => edit("status", event.target.value)} required>
+              <option value="">Select status</option>
+              {STATUS_ORDER.map(status => <option key={status}>{status}</option>)}
+            </select>
+          </label>
+          {(["startDate", "endDate"] as const).map(field => (
+            <label key={field}>{field === "startDate" ? "Start date" : "End date"}
+              <input type="date" name={field} value={fields[field]}
+                aria-invalid={error?.field === field} aria-describedby={error?.field === field ? errorId : undefined}
+                onChange={event => edit(field, event.target.value)} required />
+            </label>
+          ))}
+          {partial && <label className="projection-wide-field">% Operational
+            <select name="operational" value={fields.operational}
+              aria-invalid={error?.field === "operational"} aria-describedby={error?.field === "operational" ? errorId : undefined}
+              onChange={event => edit("operational", event.target.value)} required>
+              <option value="">Select percentage</option>
+              {OPERATIONAL_VALUES.map(value => <option key={value}>{value}</option>)}
+            </select>
+          </label>}
+        </div>
+        <p className="projection-note">Both dates are included. Apply previews the projection. Save changes confirms it.</p>
+        {error && <p className="projection-error" id={errorId} role="alert">{error.message}</p>}
+        <footer className="projection-actions">
+          <button type="button" className="outline-button" onClick={onClose}>Cancel</button>
+          <button type="submit" className="primary-button">Apply</button>
+        </footer>
+      </form>
+    </dialog>
+  );
+}
+
+function Timeline({ row, dates, today, source, projectionDrafts, onAddProjection }: {
   row: CommissioningRow; dates: CommissioningDates; today: string; source?: StatusHistorySource;
+  projectionDrafts: readonly ProjectionDraft[];
+  onAddProjection: (fields: ProjectionFields) => void;
 }) {
   const titleId = useId();
+  const markerDetailsId = useId();
+  const statusLane = useRef<HTMLDivElement>(null);
+  const [laneWidth, setLaneWidth] = useState(0);
+  const [selectedMarker, setSelectedMarker] = useState<number>();
+  const [projectionOpen, setProjectionOpen] = useState(false);
   const [history, setHistory] = useState<StatusHistoryRecord[]>();
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    const lane = statusLane.current;
+    if (!lane) return;
+    const updateWidth = () => setLaneWidth(lane.clientWidth);
+    updateWidth();
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(lane);
+    return () => observer.disconnect();
+  }, []);
+
   useEffect(() => {
     if (!source) return;
     const controller = new AbortController();
@@ -161,7 +266,8 @@ function Timeline({ row, dates, today, source }: {
   }, [source, row.key, attempt]);
 
   const assessment = assessCommissioning(dates, today);
-  const segments = useMemo(() => consolidateStatusHistory(history ?? [], dates, today), [history, dates, today]);
+  const historyWithDrafts = useMemo(() => [...(history ?? []), ...projectionDrafts.map(previewProjection)], [history, projectionDrafts]);
+  const segments = useMemo(() => consolidateStatusHistory(historyWithDrafts, dates, today), [historyWithDrafts, dates, today]);
   const points = [...Object.values(dates), today].map(dayNumber).filter((value): value is number => value !== null)
     .concat(segments.flatMap(segment => [Math.floor(segment.start), Math.ceil(segment.end)]));
   const earliest = Math.min(...points);
@@ -169,6 +275,8 @@ function Timeline({ row, dates, today, source }: {
   const padding = Math.max(2, Math.ceil((latest - earliest) * 0.08));
   const start = earliest - padding;
   const span = latest - earliest + padding * 2;
+  const { bars, markers } = useMemo(() => layoutStatusSegments(segments, start, span, laneWidth), [segments, start, span, laneWidth]);
+  const activeMarker = markers.find(marker => marker.segments[0]?.start === selectedMarker);
   const position = (day: number) => (day - start) / span * 100 + "%";
   const width = (first: number, last: number) => (last - first) / span * 100 + "%";
   const todayPosition = position(dayNumber(today)!);
@@ -190,12 +298,22 @@ function Timeline({ row, dates, today, source }: {
     : dateRange(dates.comInReal, dates.comOutReal, "Real dates pending");
   const periodLabel = (from: number, to: number) =>
     dateRange(dateFromDay(Math.floor(from)), dateFromDay(Math.ceil(to) - 1), "");
+  function periodDetail(from: number, to: number, projected: boolean) {
+    if (projected || (Number.isInteger(from) && Number.isInteger(to))) return periodLabel(from, to);
+    const first = statusBoundaryDate(from);
+    const last = statusBoundaryDate(to);
+    const clock = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    const startDate = formatDate(dateFromDay(Math.floor(from)));
+    const endDate = Math.floor(from) === Math.floor(to) ? "" : formatDate(dateFromDay(Math.floor(to))) + " ";
+    return startDate + " · " + clock.format(first) + "–" + endDate + clock.format(last);
+  }
 
   return (
     <section className="timeline-detail" aria-labelledby={titleId}>
       <div className="timeline-panel">
         <header className="timeline-heading">
           <div><h3 id={titleId}>Commissioning timeline</h3><span className="project-label">{row.project || "Unspecified project"}</span></div>
+          <button type="button" className="outline-button" disabled={!history} onClick={() => setProjectionOpen(true)}>+ Add projected status</button>
         </header>
         <time className="sr-only" dateTime={today}>Today, {formatDate(today)}</time>
         <div className="timeline-chart" aria-busy={loading}>
@@ -224,14 +342,34 @@ function Timeline({ row, dates, today, source }: {
             <strong>Real / projected</strong>
             <span className={actualError ? "timeline-error" : undefined}>{actualError || actualRange}</span>
           </div>
-          <div className="timeline-lane status">
-            {segments.map(segment => (
-              <div key={segment.start} className={"timeline-segment status-colors " + statusAppearance(segment.status) + (segment.projected ? " projected" : "")}
-                aria-hidden="true" title={segment.status + " · " + periodLabel(segment.start, segment.end)}
+          <div className="timeline-lane status" ref={statusLane}>
+            {bars.map(segment => (
+              <div key={segment.start} className={`timeline-segment status-colors ${statusAppearance(segment.status)}${segment.projected ? " projected" : ""}${segment.draft ? " draft-status" : ""}`}
+                aria-hidden="true" title={segment.status + " · " + periodLabel(segment.start, segment.end) + (segment.draft ? " · Draft" : "")}
                 style={{ left: position(segment.start), width: width(segment.start, segment.end) }}>
                 <span>{segment.status.replace(/^Commissioning Phase /, "Phase ")}</span>
               </div>
             ))}
+            {markers.map(marker => {
+              const first = marker.segments[0]!;
+              const last = marker.segments[marker.segments.length - 1]!;
+              const count = marker.segments.length;
+              const open = marker === activeMarker;
+              const label = count === 1 ? "1 short status" : count + " short statuses";
+              return (
+                <button type="button" key={first.start} className="timeline-short-marker"
+                  style={{ left: marker.left, width: STATUS_MARKER_WIDTH }}
+                  aria-label={(open ? "Hide " : "Show ") + label + " · " + periodLabel(first.start, last.end)}
+                  aria-controls={markerDetailsId} aria-expanded={open}
+                  onClick={() => setSelectedMarker(open ? undefined : first.start)}>
+                  {marker.segments.slice(0, 2).map(segment => (
+                    <i key={segment.start} className={`timeline-marker-swatch status-colors ${statusAppearance(segment.status)}${segment.projected ? " projected" : ""}`}
+                      aria-hidden="true" />
+                  ))}
+                  <span aria-hidden="true">{count > 99 ? "99+" : count}</span>
+                </button>
+              );
+            })}
           </div>
         </div>
         {segments.length > 0 && <>
@@ -243,12 +381,24 @@ function Timeline({ row, dates, today, source }: {
             {segments.map(segment => (
               <li key={segment.start} className={"status-colors " + statusAppearance(segment.status)}>
                 <i className={"timeline-swatch" + (segment.projected ? " projected" : "")} aria-hidden="true" />
-                <strong>{segment.projected ? "Projected · " : ""}{segment.status}</strong>
+                <strong>{segment.projected ? "Projected · " : ""}{segment.status}{segment.operational ? ` · ${segment.operational}` : ""}</strong>
                 <span>{periodLabel(segment.start, segment.end)}</span>
+                {segment.draft && <span className="timeline-draft-caption">Draft</span>}
               </li>
             ))}
           </ul>
         </>}
+        <div id={markerDetailsId} className="timeline-marker-details" hidden={!activeMarker}>
+          {activeMarker && <ol aria-label="Short status periods">
+            {activeMarker.segments.map(segment => (
+              <li key={segment.start}>
+                <strong>{segment.projected ? "Projected · " : ""}{segment.status}{segment.operational ? ` · ${segment.operational}` : ""}</strong>
+                <span> · {periodDetail(segment.start, segment.end, segment.projected)}</span>
+                {segment.draft && <span className="timeline-draft-caption">Draft</span>}
+              </li>
+            ))}
+          </ol>}
+        </div>
         {loading && <p className="timeline-message" role="status">Loading status history…</p>}
         {(failed || !source) && <div className="timeline-message" role="status">
           Status history could not be loaded. {failed && <button type="button" className="text-button" onClick={() => {
@@ -258,6 +408,11 @@ function Timeline({ row, dates, today, source }: {
         </div>}
         {history && !segments.length && <p className="timeline-message">No status periods to display.</p>}
       </div>
+      {projectionOpen && <ProjectionEditor context={`${row.vin || row.title_ || row.vehicleId} · ${row.project}`}
+        history={historyWithDrafts} onClose={() => setProjectionOpen(false)} onApply={fields => {
+          onAddProjection(fields);
+          setProjectionOpen(false);
+        }} />}
     </section>
   );
 }
@@ -409,6 +564,9 @@ function normalizeVehicleIdentifier(value?: string): VehicleIdentifier {
 export function CommissioningWidget({ source, vehicleSource, statusHistorySource, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle,
   vehicleIdentifierReference, unfinishedOnlyReference, onVehicleIdentifierChange, onUnfinishedOnlyChange, onCommissioningSaved }: WidgetProps) {
   const [drafts, setDrafts] = useState(new Map<string, DateDraft>());
+  const [projectionDrafts, setProjectionDrafts] = useState<ProjectionDraft[]>([]);
+  const nextProjectionId = useRef(0);
+  const [historyRevision, setHistoryRevision] = useState(0);
   const [commentDrafts, setCommentDrafts] = useState(new Map<string, CommentDraft>());
   const [editorRow, setEditorRow] = useState<CommissioningRow>();
   const [detailsRow, setDetailsRow] = useState<CommissioningRow>();
@@ -641,8 +799,9 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
   const draftRows = useMemo(() => {
     const rows = new Map([...drafts].map(([key, draft]) => [key, draft.base]));
     for (const draft of commentDrafts.values()) if (!rows.has(draft.row.key)) rows.set(draft.row.key, draft.row);
+    for (const draft of projectionDrafts) if (!rows.has(draft.row.key)) rows.set(draft.row.key, draft.row);
     return [...rows.values()];
-  }, [drafts, commentDrafts]);
+  }, [drafts, commentDrafts, projectionDrafts]);
   const reviewPage = Math.min(draftPage, Math.max(0, Math.ceil(draftRows.length / PAGE_SIZE) - 1));
   const visible = useMemo(() => {
     if (!reviewingDrafts) return currentPage ? pageState.rows : [];
@@ -658,6 +817,7 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
     dateCount ? `${dateCount} ${dateCount === 1 ? "date" : "dates"}` : "",
     statusCount ? `${statusCount} ${statusCount === 1 ? "status or percentage edit" : "status or percentage edits"}` : "",
     commentDrafts.size ? `${commentDrafts.size} shared ${commentDrafts.size === 1 ? "comment" : "comments"}` : "",
+    projectionDrafts.length ? `${projectionDrafts.length} ${projectionDrafts.length === 1 ? "projection" : "projections"}` : "",
   ].filter(Boolean).join(" · ");
   const invalidDrafts = [...drafts.values()].filter(draft => Object.keys(validateProjectDraft(draft, today)).length).length;
   const loading = filtersPending || !currentPage || pageState.phase === "loading" || pageState.phase === "waiting";
@@ -709,12 +869,14 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
   function resetRow(row: CommissioningRow) {
     setDrafts(previous => { const next = new Map(previous); next.delete(row.key); return next; });
     setCommentDrafts(previous => { const next = new Map(previous); next.delete(row.vehicleKey); return next; });
+    setProjectionDrafts(previous => previous.filter(draft => draft.row.key !== row.key));
     setSaveFeedback(undefined);
   }
 
   function resetAll() {
     setDrafts(new Map());
     setCommentDrafts(new Map());
+    setProjectionDrafts([]);
     setSaveFeedback(undefined);
     setReviewingDrafts(false);
   }
@@ -731,7 +893,7 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
 
   async function saveChanges() {
     if (savingLock.current || invalidDrafts) return;
-    const operations = buildSaveOperations(drafts, commentDrafts);
+    const operations = buildSaveOperations(drafts, commentDrafts, projectionDrafts);
     if (!operations.length) return;
     savingLock.current = true;
     setSaving(true);
@@ -740,13 +902,26 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
     let persistedChanges = false;
     try {
       const result = await saveCommissioningChanges(operations,
-        async parameters => {
-          const edits = await client(updateVehicleCommissioning).applyAction(parameters, { $returnEdits: true });
-          if (edits.editedObjectTypes.length > 0) persistedChanges = true;
+        async operation => {
+          const edits = operation.kind === "projection"
+            ? await client(modifyVmVehicleManagementByProject).applyAction(operation.parameters, { $returnEdits: true })
+            : await client(updateVehicleCommissioning).applyAction(operation.parameters, { $returnEdits: true });
+          const hasEdits = edits.type === "edits" && edits.editedObjectTypes.length > 0;
+          if (operation.kind === "projection" && !hasEdits) {
+            throw new Error("Foundry did not confirm the projection was created.");
+          }
+          if (hasEdits) persistedChanges = true;
         },
         completed => setSaveProgress({ completed, total: operations.length }));
-      const savedProjects = new Map(result.succeeded.filter(item => item.kind === "project").map(item => [item.row.key, item.row]));
-      const savedComments = new Map(result.succeeded.filter(item => item.kind === "comment").map(item => [item.row.vehicleKey, item.parameters.historic ?? null]));
+      const savedProjects = new Map<string, CommissioningRow>();
+      const savedComments = new Map<string, string | null>();
+      const savedProjections = new Set<number>();
+      for (const item of result.succeeded) {
+        if (item.kind === "projection") savedProjections.add(item.id);
+        else if (item.kind === "project") savedProjects.set(item.row.key, item.row);
+        else savedComments.set(item.row.vehicleKey, item.parameters.historic ?? null);
+      }
+      setProjectionDrafts(previous => previous.filter(draft => !savedProjections.has(draft.id)));
       setDrafts(previous => {
         const next = new Map(previous);
         for (const key of savedProjects.keys()) next.delete(key);
@@ -771,6 +946,7 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
         reloadResults();
         setOptionsRetry(value => value + 1);
         setCountsRetry(value => value + 1);
+        setHistoryRevision(value => value + 1);
       }
       if (!result.failed.length) setReviewingDrafts(false);
     } finally {
@@ -908,8 +1084,9 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
 
         {saveFeedback && <div className={`save-feedback${saveFeedback.failed.length ? " save-failed" : ""}`} role="status">
           <strong>{saveFeedback.message}</strong>
-          {saveFeedback.failed.length > 0 && <ul>{saveFeedback.failed.map(({ operation, message }) => <li key={`${operation.kind}-${operation.row.key}`}>
-            <b>{vehicleIdentifierText(operation.row, identifier)} · {operation.kind === "comment" ? "Shared comment" : operation.row.project || "Unspecified project"}</b>: {message}
+          {saveFeedback.failed.length > 0 && <ul>{saveFeedback.failed.map(({ operation, message }) => <li key={`${operation.kind}-${operation.kind === "projection" ? operation.id : operation.row.key}`}>
+            <b>{vehicleIdentifierText(operation.row, identifier)} · {operation.kind === "comment" ? "Shared comment" : operation.row.project || "Unspecified project"}</b>
+            {operation.kind === "projection" && ` · ${operation.parameters.status} (${formatDate(operation.parameters.startDate)} – ${formatDate(operation.parameters.endDate)})`}: {message}
           </li>)}</ul>}
         </div>}
 
@@ -958,7 +1135,8 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
                   const assessment = assessCommissioning(dates, today);
                   const noDates = Object.values(dates).every(date => date === null);
                   const warnings = assessment.warnings.filter(warning => !assessment.detail.includes(warning));
-                  const dirty = Boolean(draft || sharedComment);
+                  const rowProjectionDrafts = projectionDrafts.filter(item => item.row.key === row.key);
+                  const dirty = Boolean(draft || sharedComment || rowProjectionDrafts.length);
                   const isExpanded = expanded.has(row.key);
                   const timelineId = `timeline-${encodeURIComponent(row.key)}`;
                   const displayIdentifier = vehicleIdentifierText(row, identifier);
@@ -1057,7 +1235,14 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
                         </div>
                         <footer>Closing keeps your draft. Select <strong>Save changes</strong> to apply it.</footer>
                       </section>}</td></tr>
-                      <tr className="detail-row" id={timelineId} hidden={!isExpanded}><td colSpan={8}>{isExpanded && <Timeline row={row} dates={dates} today={today} source={statusHistorySource} />}</td></tr>
+                      <tr className="detail-row" id={timelineId} hidden={!isExpanded}><td colSpan={8}>{isExpanded &&
+                        <Timeline key={historyRevision} row={row} dates={dates} today={today} source={statusHistorySource}
+                          projectionDrafts={rowProjectionDrafts} onAddProjection={fields => {
+                            const id = ++nextProjectionId.current;
+                            setProjectionDrafts(previous => [...previous, { ...fields, id, row }]);
+                            setSaveFeedback(undefined);
+                          }} />}
+                      </td></tr>
                     </Fragment>
                   );
                 })}
