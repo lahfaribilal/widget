@@ -1,5 +1,5 @@
 import type { ObjectSet } from "@osdk/client";
-import type { VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
+import type { VehicleManagementByProjectTable1, VmVehicleManagementMain, VmVehiclesProjectHistorization } from "@custom-widget/sdk";
 
 export const PAGE_SIZE = 50;
 export const CHOICE_PAGE_SIZE = 200;
@@ -8,6 +8,7 @@ export const CHOICE_CACHE_TTL_MS = 5 * 60_000;
 const FACET_LIMIT = 10_000;
 export type PopulationSource = ObjectSet<VehicleManagementByProjectTable1>;
 export type VehicleSource = ObjectSet<VmVehicleManagementMain>;
+export type StatusHistorySource = ObjectSet<VmVehiclesProjectHistorization>;
 export const STATUS_ORDER = [
   "Customer Usage", "Functional Partial", "Blocking Point", "Workshop Activities", "In transit / Shipment",
   "Flying Test", "Update xCU", "Commissioning Phase 1", "Commissioning Phase 2", "Commissioning Phase 3",
@@ -236,6 +237,112 @@ export function daysBetween(start: string | null, end: string | null): number | 
 
 export function dateFromDay(day: number): string {
   return new Date(day * DAY_MS).toISOString().slice(0, 10);
+}
+
+const RECORDED_HISTORY = "TimeLine_View";
+const PROJECTED_HISTORY = "Timeline_view Projection";
+
+export interface StatusHistoryRecord {
+  status?: string | null;
+  hitorizationSource?: string | null;
+  statusStartTime?: string | null;
+  statusEndTime?: string | null;
+  startDateProjection?: string | null;
+  endDateProjection?: string | null;
+}
+
+export async function loadStatusHistory(source: StatusHistorySource, projectKey: string, signal: AbortSignal): Promise<StatusHistoryRecord[]> {
+  const history = source.where({
+    $and: [
+      { projectPk: { $eq: projectKey } },
+      { $or: [RECORDED_HISTORY, PROJECTED_HISTORY].map(value => ({ hitorizationSource: { $eq: value } })) },
+    ],
+  });
+  const records: StatusHistoryRecord[] = [];
+  const seenTokens = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    signal.throwIfAborted();
+    const page = await history.fetchPage({
+      $select: ["status", "hitorizationSource", "statusStartTime", "statusEndTime", "startDateProjection", "endDateProjection"],
+      $pageSize: PAGE_SIZE, $nextPageToken: cursor, $snapshot: true,
+    });
+    signal.throwIfAborted();
+    records.push(...page.data);
+    cursor = page.nextPageToken;
+    if (cursor && seenTokens.has(cursor)) throw new Error("Status history returned a repeated page token.");
+    if (cursor) seenTokens.add(cursor);
+  } while (cursor);
+  return records;
+}
+
+interface StatusSegment {
+  start: number;
+  end: number;
+  status: string;
+  projected: boolean;
+}
+
+function timestampDay(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const time = new Date(value);
+  if (!Number.isFinite(time.getTime())) return null;
+  // Align timestamp events with the same local calendar as the widget's Today.
+  const midnight = new Date(time);
+  midnight.setHours(0, 0, 0, 0);
+  const nextMidnight = new Date(midnight);
+  nextMidnight.setDate(nextMidnight.getDate() + 1);
+  const day = Date.UTC(time.getFullYear(), time.getMonth(), time.getDate()) / DAY_MS;
+  return day + (time.getTime() - midnight.getTime()) / (nextMidnight.getTime() - midnight.getTime());
+}
+
+export function consolidateStatusHistory(history: readonly StatusHistoryRecord[], dates: CommissioningDates, today: string): StatusSegment[] {
+  const actualStart = dayNumber(dates.comInReal);
+  const todayDay = dayNumber(today);
+  const actualEnd = dates.comOutReal ? dayNumber(dates.comOutReal) : todayDay;
+  const recordedEnd = actualEnd === null || todayDay === null ? null : Math.min(todayDay, actualEnd) + 1;
+  const intervals: StatusSegment[] = [];
+  for (const record of history) {
+    const status = record.status?.trim();
+    if (!status) continue;
+    const projected = record.hitorizationSource === PROJECTED_HISTORY;
+    const fromTime = timestampDay(record.statusStartTime);
+    const toTime = timestampDay(record.statusEndTime);
+    let start: number;
+    let end: number;
+    if (projected) {
+      const first = dayNumber(record.startDateProjection) ?? (fromTime === null ? null : Math.floor(fromTime));
+      const last = dayNumber(record.endDateProjection) ?? (toTime === null ? null : Math.floor(toTime));
+      if (first === null || last === null) continue;
+      start = first;
+      end = last + 1;
+    } else {
+      if (record.hitorizationSource !== RECORDED_HISTORY || actualStart === null || recordedEnd === null || fromTime === null) continue;
+      if (record.statusEndTime && toTime === null) continue;
+      start = Math.max(actualStart, fromTime);
+      end = Math.min(recordedEnd, toTime ?? recordedEnd);
+    }
+    if (start < end) intervals.push({ start, end, status: normalizeStatus(status), projected });
+  }
+
+  // Visit each change in boundaries; projections win over recorded periods.
+  // The latest start resolves overlaps for intervals of the same kind.
+  const boundaries = [...new Set(intervals.flatMap(({ start, end }) => [start, end]))].sort((a, b) => a - b);
+  intervals.sort((a, b) => Number(b.projected) - Number(a.projected) || b.start - a.start
+    || a.end - b.end || a.status.localeCompare(b.status));
+  const segments: StatusSegment[] = [];
+  let previousSource: StatusSegment | undefined;
+  for (let index = 0; index < boundaries.length - 1; index++) {
+    const start = boundaries[index]!;
+    const end = boundaries[index + 1]!;
+    const source = intervals.find(interval => interval.start <= start && interval.end >= end);
+    if (!source) continue;
+    const previous = segments.at(-1);
+    if (previous && previousSource === source && previous.end === start) previous.end = end;
+    else segments.push({ ...source, start, end });
+    previousSource = source;
+  }
+  return segments;
 }
 
 export function localToday(): string {

@@ -13,6 +13,7 @@ import {
   CHOICE_PAGE_SIZE, CHOICE_CONCURRENCY, CHOICE_CACHE_TTL_MS, createCharacteristicOptionsLoader,
   buildSaveOperations, changedProjectFields, editCommentDraft, editStatusDraft,
   STATUS_ORDER, normalizeStatus, compareStatuses, expandStatusValues,
+  consolidateStatusHistory, loadStatusHistory, type StatusHistoryRecord, type StatusHistorySource,
   loadVehicleComment, projectValues, saveCommissioningChanges, validateProjectDraft,
   type CommissioningDates, type CommissioningRow, type ProjectRecord, type PopulationCondition, type PopulationSource,
 } from "../src/services/commissioning.ts";
@@ -29,6 +30,72 @@ function dates(values: Partial<CommissioningDates>): CommissioningDates {
 function row(key: string, values: Partial<CommissioningDates> = {}): CommissioningRow {
   return { key, vehicleKey: "shared-vehicle", vin: "SAMPLE-VIN", vehicleId: "", contremarque: "", title_: "", vehicleFound: false, project: key, status: "Customer Usage", operational: null, dates: dates(values) };
 }
+
+test("status projections override recorded dates, including both endpoints, and extend the timeline", () => {
+  const recorded: StatusHistoryRecord = {
+    status: "Commissioning Phase 2", hitorizationSource: "TimeLine_View", statusStartTime: "2026-12-01T12:00:00",
+  };
+  const projections: StatusHistoryRecord[] = [
+    { status: "Workshop Activities", hitorizationSource: "Timeline_view Projection", startDateProjection: "2026-12-05", endDateProjection: "2026-12-06" },
+    { status: "Commissioning Phase 5", hitorizationSource: "Timeline_view Projection", startDateProjection: "2026-12-15", endDateProjection: "2026-12-15" },
+  ];
+  const history = [recorded, ...projections, { ...recorded, status: "Blocking Point", hitorizationSource: "Status_Update" }];
+  const ranges = (values: Partial<CommissioningDates>) => consolidateStatusHistory(history, dates(values), "2026-12-10")
+    .map(({ start, end, status, projected }) => [start - dayNumber("2026-12-01")! + 1, end - dayNumber("2026-12-01")!, status, projected]);
+  assert.deepEqual(ranges({ comInReal: "2026-12-03" }), [
+    [3, 4, "Commissioning Phase 2", false], [5, 6, "Workshop Activities", true],
+    [7, 10, "Commissioning Phase 2", false], [15, 15, "Commissioning Phase 5", true],
+  ]);
+  assert.deepEqual(ranges({ comInReal: "2026-12-03", comOutReal: "2026-12-05" }), [
+    [3, 4, "Commissioning Phase 2", false], [5, 6, "Workshop Activities", true],
+    [15, 15, "Commissioning Phase 5", true],
+  ]);
+  assert.deepEqual(ranges({}), [[5, 6, "Workshop Activities", true], [15, 15, "Commissioning Phase 5", true]]);
+});
+
+test("status history retains sub-day changes and can display legacy projection timestamps", () => {
+  const start = dayNumber("2026-12-03")!;
+  const history = [
+    { status: "General Assembly", hitorizationSource: "TimeLine_View", statusStartTime: "2026-12-03T00:00:00", statusEndTime: "2026-12-03T12:00:00" },
+    { status: "Blocking point", hitorizationSource: "TimeLine_View", statusStartTime: "2026-12-03T12:00:00" },
+    { status: "Customer Usage", hitorizationSource: "Timeline_view Projection", statusStartTime: "2026-12-05T17:00:00", statusEndTime: "2026-12-06T17:00:00" },
+  ];
+  assert.deepEqual(consolidateStatusHistory(history, dates({ comInReal: "2026-12-03", comOutReal: "2026-12-03" }), "2026-12-04"), [
+    { start, end: start + 0.5, status: "General Assembly", projected: false },
+    { start: start + 0.5, end: start + 1, status: "Blocking Point", projected: false },
+    { start: start + 2, end: start + 4, status: "Customer Usage", projected: true },
+  ]);
+});
+
+test("loads only one association's timeline sources and follows history page tokens", async () => {
+  const queries: unknown[] = [];
+  const tokens: unknown[] = [];
+  const recorded = { status: "Commissioning Phase 2", hitorizationSource: "TimeLine_View" };
+  const projected = { status: "Commissioning Phase 3", hitorizationSource: "Timeline_view Projection" };
+  const source = {
+    where(query: unknown) {
+      queries.push(query);
+      return {
+        async fetchPage({ $nextPageToken, $snapshot }: { $nextPageToken?: string; $snapshot: boolean }) {
+          assert.equal($snapshot, true);
+          tokens.push($nextPageToken);
+          return $nextPageToken ? { data: [projected] } : { data: [recorded], nextPageToken: "next" };
+        },
+      };
+    },
+  } as unknown as StatusHistorySource;
+  assert.deepEqual(await loadStatusHistory(source, "585822602156", new AbortController().signal), [recorded, projected]);
+  assert.deepEqual(queries, [{
+    $and: [
+      { projectPk: { $eq: "585822602156" } },
+      { $or: [
+        { hitorizationSource: { $eq: "TimeLine_View" } },
+        { hitorizationSource: { $eq: "Timeline_view Projection" } },
+      ] },
+    ],
+  }]);
+  assert.deepEqual(tokens, [undefined, "next"]);
+});
 
 test("calendar durations exclude an inclusive day and remain stable across DST", () => {
   assert.equal(daysBetween("2026-03-08", "2026-03-08"), 0);

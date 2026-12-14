@@ -1,5 +1,5 @@
 import { createRoot } from "react-dom/client";
-import { updateVehicleCommissioning, VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
+import { updateVehicleCommissioning, VehicleManagementByProjectTable1, VmVehicleManagementMain, VmVehiclesProjectHistorization } from "@custom-widget/sdk";
 import { FoundryWidget, useFoundryWidgetContext } from "@osdk/widget.client-react";
 import MainConfig from "./main.config.js";
 import { client } from "./client.js";
@@ -7,6 +7,7 @@ import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, typ
 import {
   DATE_LABELS, EMPTY_FILTERS, PAGE_SIZE, assessCommissioning, changedDates, dateFromDay,
   dayNumber, editDateDraft, formatDate, loadPopulationPage, loadPopulationOptions,
+  consolidateStatusHistory, loadStatusHistory, type StatusHistoryRecord, type StatusHistorySource,
   loadPopulationCounts, localToday, populationFilterKey, IDENTIFIER_LABELS, vehicleIdentifierText,
   CHARACTERISTIC_FIELDS, CHARACTERISTIC_LABELS, createCharacteristicOptionsLoader, type CharacteristicOptions,
   buildSaveOperations, changedProjectFields, editCommentDraft, editStatusDraft, isFunctionalPartial,
@@ -23,6 +24,7 @@ import "./widget.css";
 interface WidgetProps {
   source?: PopulationSource;
   vehicleSource?: VehicleSource;
+  statusHistorySource?: StatusHistorySource;
   hostError?: string;
   sharedFilters?: SharedFilters;
   vehicleIdentifierReference?: string;
@@ -140,100 +142,63 @@ function DateCell({ field, value, changed, error, context, today, onChange }: {
   );
 }
 
-function Timeline({ row, dates, today }: { row: CommissioningRow; dates: CommissioningDates; today: string }) {
+function Timeline({ row, dates, today, source }: {
+  row: CommissioningRow; dates: CommissioningDates; today: string; source?: StatusHistorySource;
+}) {
   const titleId = useId();
+  const [history, setHistory] = useState<StatusHistoryRecord[]>();
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    if (!source) return;
+    const controller = new AbortController();
+    loadStatusHistory(source, row.key, controller.signal).then(records => {
+      if (!controller.signal.aborted) setHistory(records);
+    }).catch(() => {
+      if (!controller.signal.aborted) setFailed(true);
+    });
+    return () => controller.abort();
+  }, [source, row.key, attempt]);
+
   const assessment = assessCommissioning(dates, today);
-  const ongoing = assessment.phase === "Ongoing";
-  const points = [...Object.values(dates), today].map(dayNumber).filter((value): value is number => value !== null);
+  const segments = useMemo(() => consolidateStatusHistory(history ?? [], dates, today), [history, dates, today]);
+  const points = [...Object.values(dates), today].map(dayNumber).filter((value): value is number => value !== null)
+    .concat(segments.flatMap(segment => [Math.floor(segment.start), Math.ceil(segment.end)]));
   const earliest = Math.min(...points);
   const latest = Math.max(...points);
   const padding = Math.max(2, Math.ceil((latest - earliest) * 0.08));
   const start = earliest - padding;
   const span = latest - earliest + padding * 2;
-  const position = (day: number) => `${(day - start) / span * 100}%`;
-  const todayDay = dayNumber(today)!;
-  const todayPosition = position(todayDay);
-  const ticks = points.length > 1 ? Array.from({ length: 5 }, (_, index) => start + Math.round(span * index / 4)) : [];
-  const dayCount = (days: number) => `${Math.abs(days)} ${Math.abs(days) === 1 ? "day" : "days"}`;
-  const planEnd = dayNumber(dates.comOutTheory);
-  const realEnd = ongoing ? todayDay : dayNumber(dates.comOutReal);
-  const endDelay = assessment.endDelay;
-  const startDelay = assessment.startDelay;
-  let startSummary: string | undefined;
-  let finishSummary: string | undefined;
-  if (assessment.tone !== "invalid") {
-    if (startDelay !== null) {
-      if (!dates.comInReal) startSummary = `Start overdue by ${dayCount(startDelay)}`;
-      else if (startDelay === 0) startSummary = "Started as planned";
-      else startSummary = `Started ${dayCount(startDelay)} ${startDelay < 0 ? "early" : "late"}`;
-    }
-    if (endDelay !== null) {
-      if (ongoing) {
-        finishSummary = endDelay === 0 ? "Planned end today"
-          : `${dayCount(endDelay)} ${endDelay < 0 ? "until" : "past"} planned end`;
-      } else {
-        finishSummary = endDelay === 0 ? "Finished as planned"
-          : `Finished ${dayCount(endDelay)} ${endDelay < 0 ? "early" : "late"}`;
-      }
-    }
-  }
-  const finishGap = finishSummary && planEnd !== null && realEnd !== null && planEnd !== realEnd
-    ? { planEnd, realEnd, start: Math.min(planEnd, realEnd), end: Math.max(planEnd, realEnd) } : undefined;
+  const position = (day: number) => (day - start) / span * 100 + "%";
+  const width = (first: number, last: number) => (last - first) / span * 100 + "%";
+  const todayPosition = position(dayNumber(today)!);
+  const ticks = Array.from({ length: 5 }, (_, index) => start + Math.round(span * index / 4));
+  const theoryStart = dayNumber(dates.comInTheory);
+  const theoryEnd = dayNumber(dates.comOutTheory);
+  const theoryError = assessment.errors.comInTheory || assessment.errors.comOutTheory;
+  const actualError = assessment.errors.comInReal || assessment.errors.comOutReal;
+  const loading = Boolean(source) && !history && !failed;
 
-  function lane(firstField: DateField, lastField: DateField, kind: "theory" | "real") {
-    const first = dates[firstField];
-    const error = assessment.errors[firstField] || assessment.errors[lastField];
-    const toToday = kind === "real" && ongoing && !error;
-    const last = toToday ? today : dates[lastField];
-    const firstDay = dayNumber(first);
-    const lastDay = dayNumber(last);
-    const drawable = !error && firstDay !== null && lastDay !== null;
-    let range: string | undefined;
-    let note = error;
-    if (firstDay !== null && lastDay !== null) {
-      if (toToday) range = `${formatDate(first)} to Today`;
-      else if (first === last) range = formatDate(first);
-      else range = `${formatDate(first, first?.slice(0, 4) !== last?.slice(0, 4))} – ${formatDate(last)}`;
-      if (!note && toToday) note = "Ongoing";
-    } else if (firstDay !== null) {
-      range = `Start ${formatDate(first)}`;
-      note ||= "End missing";
-    } else if (lastDay !== null && !toToday) {
-      range = `End ${formatDate(last)}`;
-      note ||= "Start missing";
-    } else {
-      note ||= kind === "real" ? "Not started" : "Theory dates missing";
-    }
-    return (
-      <Fragment>
-        <div className={`timeline-lane-info ${kind}`}>
-          <strong>{kind === "theory" ? "Theory" : "Real"}</strong>
-          {range && <span>{range}</span>}
-          {note && <span className={error ? "timeline-error" : undefined}>{note}</span>}
-        </div>
-        <div className={`timeline-lane ${kind}`} aria-hidden="true">
-          {finishGap && <i className="timeline-finish-guide planned" style={{ left: position(finishGap.planEnd) }} />}
-          {finishGap && kind === "real" && <i className="timeline-finish-guide actual" style={{ left: position(finishGap.realEnd) }} />}
-          {drawable && firstDay < lastDay && <i className={`timeline-bar${toToday ? " ongoing" : ""}`}
-            style={{ left: position(firstDay), width: `${(lastDay - firstDay) / span * 100}%` }} />}
-          {firstDay !== null && firstDay !== lastDay &&
-            <i className="timeline-endpoint start" style={{ left: position(firstDay) }} />}
-          {lastDay !== null &&
-            <i className={`timeline-endpoint end${toToday ? " ongoing" : ""}`} style={{ left: position(lastDay) }} />}
-        </div>
-      </Fragment>
-    );
+  function dateRange(first: string | null, last: string | null, missing: string) {
+    if (!first) return last ? "End " + formatDate(last) : missing;
+    if (!last) return "Start " + formatDate(first);
+    return first === last ? formatDate(first)
+      : formatDate(first, first.slice(0, 4) !== last.slice(0, 4)) + " – " + formatDate(last);
   }
+
+  const actualRange = assessment.phase === "Ongoing" ? formatDate(dates.comInReal) + " to Today"
+    : dateRange(dates.comInReal, dates.comOutReal, "Real dates pending");
+  const periodLabel = (from: number, to: number) =>
+    dateRange(dateFromDay(Math.floor(from)), dateFromDay(Math.ceil(to) - 1), "");
 
   return (
-    <section className="timeline-detail" data-tone={assessment.tone} aria-labelledby={titleId}>
+    <section className="timeline-detail" aria-labelledby={titleId}>
       <div className="timeline-panel">
         <header className="timeline-heading">
-          <div><h3 id={titleId}>Theory / Real timeline</h3><span>{row.project || "Unspecified project"}</span></div>
-          {startSummary && <p>{startSummary}</p>}
+          <div><h3 id={titleId}>Commissioning timeline</h3><span className="project-label">{row.project || "Unspecified project"}</span></div>
         </header>
         <time className="sr-only" dateTime={today}>Today, {formatDate(today)}</time>
-        <div className="timeline-chart">
+        <div className="timeline-chart" aria-busy={loading}>
           <div className="timeline-axis" aria-hidden="true">
             <span className="timeline-today-tag" style={{ "--today-position": todayPosition } as CSSProperties}>
               Today · {formatDate(today, false)}
@@ -245,22 +210,58 @@ function Timeline({ row, dates, today }: { row: CommissioningRow; dates: Commiss
             {ticks.map(tick => <i key={tick} className="timeline-gridline" style={{ left: position(tick) }} />)}
             <i className="timeline-today-line" style={{ left: todayPosition }} />
           </div>
-          {lane("comInTheory", "comOutTheory", "theory")}
-          {lane("comInReal", "comOutReal", "real")}
-          {finishSummary && (
-            <div className={`timeline-finish${finishGap ? " has-gap" : ""}`}>
-              {finishGap && <i className="timeline-bracket" aria-hidden="true"
-                style={{ left: position(finishGap.start), right: `${(start + span - finishGap.end) / span * 100}%` }} />}
-              <strong style={finishGap ? { "--finish-center": position((finishGap.start + finishGap.end) / 2) } as CSSProperties : undefined}>
-                {finishSummary}
-              </strong>
-            </div>
-          )}
+          <div className="timeline-lane-info theory">
+            <strong>Theory</strong>
+            <span className={theoryError ? "timeline-error" : undefined}>{theoryError || dateRange(dates.comInTheory, dates.comOutTheory, "Theory dates missing")}</span>
+          </div>
+          <div className="timeline-lane theory" aria-hidden="true">
+            {!theoryError && theoryStart !== null && theoryEnd !== null && theoryEnd > theoryStart &&
+              <i className="timeline-bar" style={{ left: position(theoryStart), width: width(theoryStart, theoryEnd) }} />}
+            {theoryStart !== null && theoryStart !== theoryEnd && <i className="timeline-endpoint" style={{ left: position(theoryStart) }} />}
+            {theoryEnd !== null && <i className="timeline-endpoint" style={{ left: position(theoryEnd) }} />}
+          </div>
+          <div className="timeline-lane-info status">
+            <strong>Real / projected</strong>
+            <span className={actualError ? "timeline-error" : undefined}>{actualError || actualRange}</span>
+          </div>
+          <div className="timeline-lane status">
+            {segments.map(segment => (
+              <div key={segment.start} className={"timeline-segment status-colors " + statusAppearance(segment.status) + (segment.projected ? " projected" : "")}
+                aria-hidden="true" title={segment.status + " · " + periodLabel(segment.start, segment.end)}
+                style={{ left: position(segment.start), width: width(segment.start, segment.end) }}>
+                <span>{segment.status.replace(/^Commissioning Phase /, "Phase ")}</span>
+              </div>
+            ))}
+          </div>
         </div>
+        {segments.length > 0 && <>
+          <div className="timeline-legend" aria-hidden="true">
+            <span><i className="timeline-swatch status-colors purple2" /> Recorded</span>
+            <span><i className="timeline-swatch status-colors purple5 projected" /> Projected</span>
+          </div>
+          <ul className="timeline-periods" aria-label="Consolidated status periods">
+            {segments.map(segment => (
+              <li key={segment.start} className={"status-colors " + statusAppearance(segment.status)}>
+                <i className={"timeline-swatch" + (segment.projected ? " projected" : "")} aria-hidden="true" />
+                <strong>{segment.projected ? "Projected · " : ""}{segment.status}</strong>
+                <span>{periodLabel(segment.start, segment.end)}</span>
+              </li>
+            ))}
+          </ul>
+        </>}
+        {loading && <p className="timeline-message" role="status">Loading status history…</p>}
+        {(failed || !source) && <div className="timeline-message" role="status">
+          Status history could not be loaded. {failed && <button type="button" className="text-button" onClick={() => {
+            setFailed(false);
+            setAttempt(previous => previous + 1);
+          }}>Retry</button>}
+        </div>}
+        {history && !segments.length && <p className="timeline-message">No status periods to display.</p>}
       </div>
     </section>
   );
 }
+
 
 const STATUS_APPEARANCE = new Map([
   ["customer usage", "green"],
@@ -405,7 +406,7 @@ function normalizeVehicleIdentifier(value?: string): VehicleIdentifier {
   return value && Object.prototype.hasOwnProperty.call(IDENTIFIER_LABELS, value) ? value as VehicleIdentifier : "title_";
 }
 
-export function CommissioningWidget({ source, vehicleSource, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle,
+export function CommissioningWidget({ source, vehicleSource, statusHistorySource, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle,
   vehicleIdentifierReference, unfinishedOnlyReference, onVehicleIdentifierChange, onUnfinishedOnlyChange, onCommissioningSaved }: WidgetProps) {
   const [drafts, setDrafts] = useState(new Map<string, DateDraft>());
   const [commentDrafts, setCommentDrafts] = useState(new Map<string, CommentDraft>());
@@ -1056,7 +1057,7 @@ export function CommissioningWidget({ source, vehicleSource, hostError, sharedFi
                         </div>
                         <footer>Closing keeps your draft. Select <strong>Save changes</strong> to apply it.</footer>
                       </section>}</td></tr>
-                      <tr className="detail-row" id={timelineId} hidden={!isExpanded}><td colSpan={8}>{isExpanded && <Timeline row={row} dates={dates} today={today} />}</td></tr>
+                      <tr className="detail-row" id={timelineId} hidden={!isExpanded}><td colSpan={8}>{isExpanded && <Timeline row={row} dates={dates} today={today} source={statusHistorySource} />}</td></tr>
                     </Fragment>
                   );
                 })}
@@ -1094,6 +1095,7 @@ function ConnectedCommissioning() {
   const ready = parameters.state === "loaded" || parameters.state === "reloading";
   const vehicleSource = useMemo(() => client(VmVehicleManagementMain), []);
   const associationSource = useMemo(() => client(VehicleManagementByProjectTable1), []);
+  const statusHistorySource = useMemo(() => client(VmVehiclesProjectHistorization), []);
   const values = parameters.values;
   const sharedFilters: SharedFilters | undefined = ready ? {
     projects: values.selectedProjects, statuses: values.selectedStatuses,
@@ -1121,6 +1123,7 @@ function ConnectedCommissioning() {
     <CommissioningWidget
       source={ready ? associationSource : undefined}
       vehicleSource={vehicleSource}
+      statusHistorySource={statusHistorySource}
       hostError={parameters.state === "failed" ? "Workshop parameters could not be loaded. Check the widget bindings." : undefined}
       sharedFilters={sharedFilters}
       onSharedFilterChange={updateSharedFilter}
