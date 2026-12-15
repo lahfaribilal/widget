@@ -388,6 +388,10 @@ html, body, #root { margin: 0; height: 100%; }
 .timeline-periods { padding: 0; list-style: none; gap: 6px; }
 .timeline-periods > li { flex-wrap: wrap; padding: 4px 6px; border: 1px solid var(--line); border-radius: 5px; }
 .timeline-periods strong { color: var(--status-ink); }
+.timeline-projection-edit { display: inline-flex; align-items: center; gap: 7px; padding: 4px 7px; border: 1px solid var(--status-ink); border-radius: 4px; color: var(--status-ink); background: var(--status-fill); font: inherit; cursor: pointer; }
+.timeline-projection-edit:hover { box-shadow: 0 0 0 2px var(--accent-soft); }
+.timeline-projection-edit:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.timeline-projection-edit:disabled { opacity: .6; cursor: wait; }
 .timeline-swatch { width: 11px; height: 11px; flex: none; }
 .timeline-message { margin: 9px 0 0; color: var(--secondary); font-size: 12px; }
 .timeline-segment.draft-status { outline: 1px dashed var(--accent-hover); outline-offset: -2px; }

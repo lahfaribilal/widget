@@ -15,12 +15,67 @@ import {
   STATUS_ORDER, normalizeStatus, compareStatuses, expandStatusValues,
   consolidateStatusHistory, loadStatusHistory, type StatusHistoryRecord, type StatusHistorySource,
   layoutStatusSegments, statusBoundaryDate,
-  previewProjection, validateProjection,
+  previewProjection, validateProjection, applyProjectionDrafts, projectionFieldsFromHistory, loadProjectionKey,
+  type ProjectionSource, type ProjectionDraft,
   loadVehicleComment, projectValues, saveCommissioningChanges, validateProjectDraft,
   type CommissioningDates, type CommissioningRow, type ProjectRecord, type PopulationCondition, type PopulationSource,
 } from "../src/services/commissioning.ts";
 
 const today = "2026-12-03";
+
+test("editing a projection replaces its full range and validates against other projections", () => {
+  const original: StatusHistoryRecord = { $primaryKey: "gantt-1", status: "Commissioning Phase 3",
+    hitorizationSource: "Timeline_view Projection", startDateProjection: "2027-02-15", endDateProjection: "2027-02-16" };
+  const other = { ...original, $primaryKey: "gantt-2", startDateProjection: "2027-02-20", endDateProjection: "2027-02-21" };
+  const recorded = { $primaryKey: "recorded", status: "Customer Usage", hitorizationSource: "TimeLine_View" };
+  const base = projectionFieldsFromHistory(original)!;
+  assert.equal(base.endDate, "2027-02-16");
+  const edit: ProjectionDraft = { ...base, id: 1, row: row("association"), projectionKey: "projection-1",
+    historyKey: "gantt-1", base, status: "Functional Partial", operational: "50%", startDate: "2027-02-17", endDate: "2027-02-18" };
+  const history = [recorded, original, other];
+  const preview = applyProjectionDrafts(history, [edit]);
+  assert.equal(preview.length, 3);
+  assert.ok(preview.includes(recorded));
+  assert.ok(!preview.includes(original));
+  assert.equal(preview.find(record => record.$primaryKey === "gantt-1")?.draftId, 1);
+  const validationHistory = preview.filter(record => record.draftId !== edit.id);
+  assert.equal(validateProjection(edit, validationHistory), undefined);
+  assert.match(validateProjection({ ...edit, endDate: "2027-02-20" }, validationHistory)?.message ?? "", /Overlaps/);
+  assert.deepEqual(applyProjectionDrafts(history, []), history);
+  assert.equal(original.status, "Commissioning Phase 3");
+});
+
+test("projection lookup uses the association and history link and rejects ambiguous matches", async () => {
+  let matches = [{ $primaryKey: "different-projection-key" }];
+  const source = { where(query: unknown) {
+    assert.deepEqual(query, { $and: [{ projectPk: { $eq: "association" } }, { historyRecordId: { $eq: "gantt-key" } }] });
+    return { async fetchPage() { return { data: matches }; } };
+  } } as unknown as ProjectionSource;
+  const signal = new AbortController().signal;
+  assert.equal(await loadProjectionKey(source, "association", "gantt-key", signal), "different-projection-key");
+  matches = [];
+  await assert.rejects(loadProjectionKey(source, "association", "gantt-key", signal), /unique projection/);
+  matches = [{ $primaryKey: "one" }, { $primaryKey: "two" }];
+  await assert.rejects(loadProjectionKey(source, "association", "gantt-key", signal), /unique projection/);
+});
+
+test("mixed projection saves select edit and create separately and retain failed edits", async () => {
+  const fields = { status: "Functional Partial", operational: "50%", startDate: "2027-02-15", endDate: "2027-02-16" };
+  const operations = buildSaveOperations(new Map(), new Map(), [
+    { ...fields, id: 1, row: row("association"), projectionKey: "projection-key", historyKey: "gantt-key" },
+    { ...fields, id: 2, row: row("association") },
+  ]);
+  const edit = operations[0];
+  assert.ok(edit?.kind === "projectionEdit");
+  assert.equal(edit.parameters.projection, "projection-key");
+  assert.equal(edit.parameters.project, "association");
+  assert.equal(operations[1]?.kind, "projection");
+  const result = await saveCommissioningChanges(operations, async operation => {
+    if (operation.kind === "projectionEdit") throw new Error("Permission denied");
+  });
+  assert.equal(result.failed[0]?.operation, edit);
+  assert.equal(result.succeeded[0], operations[1]);
+});
 const emptyDates: CommissioningDates = {
   comInTheory: null, comOutTheory: null, comInReal: null, comOutReal: null,
 };

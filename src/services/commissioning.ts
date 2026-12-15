@@ -1,5 +1,5 @@
 import type { ObjectSet } from "@osdk/client";
-import type { VehicleManagementByProjectTable1, VmVehicleManagementMain, VmVehiclesProjectHistorization } from "@custom-widget/sdk";
+import type { VehicleManagementByProjectTable1, VmVehicleManagementMain, VmVehiclesProjectHistorization, VmVehicleProjectionByProject } from "@custom-widget/sdk";
 
 export const PAGE_SIZE = 50;
 export const CHOICE_PAGE_SIZE = 200;
@@ -8,6 +8,7 @@ export const CHOICE_CACHE_TTL_MS = 5 * 60_000;
 const FACET_LIMIT = 10_000;
 export type PopulationSource = ObjectSet<VehicleManagementByProjectTable1>;
 export type VehicleSource = ObjectSet<VmVehicleManagementMain>;
+export type ProjectionSource = ObjectSet<VmVehicleProjectionByProject>;
 export type StatusHistorySource = ObjectSet<VmVehiclesProjectHistorization>;
 export const STATUS_ORDER = [
   "Customer Usage", "Functional Partial", "Blocking Point", "Workshop Activities", "In transit / Shipment",
@@ -179,11 +180,19 @@ export interface ProjectionFields {
 }
 
 export interface ProjectionDraft extends ProjectionFields {
+  projectionKey?: string;
+  historyKey?: string;
+  base?: ProjectionFields;
   id: number;
   row: CommissioningRow;
 }
 
 export type SaveOperation = CommissioningSaveOperation | {
+  kind: "projectionEdit";
+  id: number;
+  row: CommissioningRow;
+  parameters: ProjectionFields & { project: string; projection: string; currentUser: string };
+} | {
   kind: "projection";
   id: number;
   row: CommissioningRow;
@@ -262,6 +271,8 @@ const RECORDED_HISTORY = "TimeLine_View";
 const PROJECTED_HISTORY = "Timeline_view Projection";
 
 export interface StatusHistoryRecord {
+  $primaryKey?: string;
+  draftId?: number;
   status?: string | null;
   operational?: string | null;
   draft?: boolean;
@@ -361,6 +372,32 @@ export function previewProjection(draft: ProjectionFields): StatusHistoryRecord 
     status: draft.status, operational: draft.operational, startDateProjection: draft.startDate,
     endDateProjection: draft.endDate, hitorizationSource: PROJECTED_HISTORY, draft: true,
   };
+}
+
+/** Resolve the projection object through its explicit Gantt link, scoped to this association. */
+export async function loadProjectionKey(source: ProjectionSource, projectKey: string, historyKey: string, signal: AbortSignal): Promise<string> {
+  signal.throwIfAborted();
+  const page = await source.where({ $and: [
+    { projectPk: { $eq: projectKey } }, { historyRecordId: { $eq: historyKey } },
+  ] }).fetchPage({ $select: ["historyRecordId"], $pageSize: 2 });
+  signal.throwIfAborted();
+  if (page.data.length !== 1 || page.nextPageToken || !page.data[0]?.$primaryKey) {
+    throw new Error("A unique projection linked to this timeline entry could not be found.");
+  }
+  return page.data[0].$primaryKey;
+}
+
+export function projectionFieldsFromHistory(record: StatusHistoryRecord): ProjectionFields | undefined {
+  const range = projectionDays(record);
+  if (record.hitorizationSource !== PROJECTED_HISTORY || !range || range.end <= range.start) return;
+  return { status: normalizeStatus(record.status || ""), startDate: dateFromDay(range.start),
+    endDate: dateFromDay(range.end - 1), operational: record.operational || "" };
+}
+
+export function applyProjectionDrafts(history: readonly StatusHistoryRecord[], drafts: readonly ProjectionDraft[]): StatusHistoryRecord[] {
+  const replaced = new Set(drafts.map(draft => draft.historyKey).filter(Boolean));
+  return [...history.filter(record => !record.$primaryKey || !replaced.has(record.$primaryKey)),
+    ...drafts.map(draft => ({ ...previewProjection(draft), $primaryKey: draft.historyKey, draftId: draft.id }))];
 }
 
 export function validateProjection(fields: ProjectionFields, history: readonly StatusHistoryRecord[]):
@@ -998,12 +1035,12 @@ export function buildSaveOperations(
     operations.push({ kind: "comment", row: draft.row, parameters });
   }
   // Save current-status edits first so they cannot close a newly added projection in this batch.
-  for (const { id, row, status, operational, startDate, endDate } of projections) {
-    operations.push({
-      kind: "projection", id, row,
-      parameters: { project: row.key, status, startDate, endDate,
-        operational: isFunctionalPartial(status) ? operational : "", currentUser: "" },
-    });
+  for (const { id, row, status, operational, startDate, endDate, projectionKey } of projections) {
+    const parameters = { project: row.key, status, startDate, endDate,
+      operational: isFunctionalPartial(status) ? operational : "", currentUser: "" };
+    operations.push(projectionKey
+      ? { kind: "projectionEdit", id, row, parameters: { ...parameters, projection: projectionKey } }
+      : { kind: "projection", id, row, parameters });
   }
   return operations;
 }

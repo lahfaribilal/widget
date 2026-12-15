@@ -1,7 +1,7 @@
 import { createRoot } from "react-dom/client";
 import {
-  modifyVmVehicleManagementByProject, updateVehicleCommissioning, VehicleManagementByProjectTable1,
-  VmVehicleManagementMain, VmVehiclesProjectHistorization,
+  editnProjectedStatus, modifyVmVehicleManagementByProject, updateVehicleCommissioning, VehicleManagementByProjectTable1,
+  VmVehicleManagementMain, VmVehiclesProjectHistorization, VmVehicleProjectionByProject,
 } from "@custom-widget/sdk";
 import { FoundryWidget, useFoundryWidgetContext } from "@osdk/widget.client-react";
 import MainConfig from "./main.config.js";
@@ -12,7 +12,7 @@ import {
   dayNumber, editDateDraft, formatDate, loadPopulationPage, loadPopulationOptions,
   consolidateStatusHistory, loadStatusHistory, type StatusHistoryRecord, type StatusHistorySource,
   layoutStatusSegments, statusBoundaryDate, STATUS_MARKER_WIDTH,
-  previewProjection, validateProjection, type ProjectionDraft, type ProjectionFields,
+  applyProjectionDrafts, loadProjectionKey, projectionFieldsFromHistory, type ProjectionSource, validateProjection, type ProjectionDraft, type ProjectionFields,
   loadPopulationCounts, localToday, populationFilterKey, IDENTIFIER_LABELS, vehicleIdentifierText,
   CHARACTERISTIC_FIELDS, CHARACTERISTIC_LABELS, createCharacteristicOptionsLoader, type CharacteristicOptions,
   buildSaveOperations, changedProjectFields, editCommentDraft, editStatusDraft, isFunctionalPartial,
@@ -30,6 +30,7 @@ interface WidgetProps {
   source?: PopulationSource;
   vehicleSource?: VehicleSource;
   statusHistorySource?: StatusHistorySource;
+  projectionSource?: ProjectionSource;
   hostError?: string;
   sharedFilters?: SharedFilters;
   vehicleIdentifierReference?: string;
@@ -147,7 +148,8 @@ function DateCell({ field, value, changed, error, context, today, onChange }: {
   );
 }
 
-function ProjectionEditor({ context, history, onApply, onClose }: {
+function ProjectionEditor({ context, history, initial, onApply, onClose }: {
+  initial?: ProjectionFields;
   context: string;
   history: readonly StatusHistoryRecord[];
   onApply: (fields: ProjectionFields) => void;
@@ -157,7 +159,7 @@ function ProjectionEditor({ context, history, onApply, onClose }: {
   const statusInput = useRef<HTMLSelectElement>(null);
   const titleId = useId();
   const errorId = useId();
-  const [fields, setFields] = useState<ProjectionFields>({ status: "", startDate: "", endDate: "", operational: "" });
+  const [fields, setFields] = useState<ProjectionFields>(initial ?? { status: "", startDate: "", endDate: "", operational: "" });
   const [error, setError] = useState<ReturnType<typeof validateProjection>>();
   const partial = isFunctionalPartial(fields.status);
   useEffect(() => {
@@ -182,7 +184,7 @@ function ProjectionEditor({ context, history, onApply, onClose }: {
   return (
     <dialog ref={dialog} className="projection-dialog" aria-labelledby={titleId}
       onCancel={event => { event.preventDefault(); onClose(); }}>
-      <header><h3 id={titleId}>Add projected status</h3><p>{context}</p></header>
+      <header><h3 id={titleId}>{initial ? "Edit" : "Add"} projected status</h3><p>{context}</p></header>
       <form className="projection-form" noValidate onSubmit={event => {
         event.preventDefault();
         const issue = validateProjection(fields, history);
@@ -230,10 +232,11 @@ function ProjectionEditor({ context, history, onApply, onClose }: {
   );
 }
 
-function Timeline({ row, dates, today, source, projectionDrafts, onAddProjection }: {
+function Timeline({ row, dates, today, source, projectionSource, projectionDrafts, onApplyProjection }: {
+  projectionSource?: ProjectionSource;
   row: CommissioningRow; dates: CommissioningDates; today: string; source?: StatusHistorySource;
   projectionDrafts: readonly ProjectionDraft[];
-  onAddProjection: (fields: ProjectionFields) => void;
+  onApplyProjection: (fields: ProjectionFields, target?: ProjectionDraft) => void;
 }) {
   const titleId = useId();
   const markerDetailsId = useId();
@@ -241,6 +244,11 @@ function Timeline({ row, dates, today, source, projectionDrafts, onAddProjection
   const [laneWidth, setLaneWidth] = useState(0);
   const [selectedMarker, setSelectedMarker] = useState<number>();
   const [projectionOpen, setProjectionOpen] = useState(false);
+  const [editingProjection, setEditingProjection] = useState<ProjectionDraft>();
+  const [projectionLoading, setProjectionLoading] = useState(false);
+  const [projectionError, setProjectionError] = useState("");
+  const projectionRequest = useRef<AbortController | undefined>(undefined);
+  useEffect(() => () => projectionRequest.current?.abort(), []);
   const [history, setHistory] = useState<StatusHistoryRecord[]>();
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -266,7 +274,38 @@ function Timeline({ row, dates, today, source, projectionDrafts, onAddProjection
   }, [source, row.key, attempt]);
 
   const assessment = assessCommissioning(dates, today);
-  const historyWithDrafts = useMemo(() => [...(history ?? []), ...projectionDrafts.map(previewProjection)], [history, projectionDrafts]);
+  const historyWithDrafts = useMemo(() => applyProjectionDrafts(history ?? [], projectionDrafts), [history, projectionDrafts]);
+  const projectionPeriods = historyWithDrafts.flatMap(record => {
+    const fields = projectionFieldsFromHistory(record);
+    return fields ? [{ record, fields }] : [];
+  });
+
+  async function openProjection(record: StatusHistoryRecord, fields: ProjectionFields) {
+    setProjectionError("");
+    const draft = projectionDrafts.find(item => item.id === record.draftId);
+    if (draft) {
+      setEditingProjection(draft);
+      setProjectionOpen(true);
+      return;
+    }
+    if (!projectionSource || !record.$primaryKey) {
+      setProjectionError("The projection reference is unavailable. Reload the timeline and try again.");
+      return;
+    }
+    const controller = new AbortController();
+    projectionRequest.current?.abort();
+    projectionRequest.current = controller;
+    setProjectionLoading(true);
+    try {
+      const projectionKey = await loadProjectionKey(projectionSource, row.key, record.$primaryKey, controller.signal);
+      setEditingProjection({ ...fields, id: 0, row, projectionKey, historyKey: record.$primaryKey, base: fields });
+      setProjectionOpen(true);
+    } catch (error) {
+      if (!controller.signal.aborted) setProjectionError(error instanceof Error ? error.message : "The projection could not be loaded.");
+    } finally {
+      if (!controller.signal.aborted) setProjectionLoading(false);
+    }
+  }
   const segments = useMemo(() => consolidateStatusHistory(historyWithDrafts, dates, today), [historyWithDrafts, dates, today]);
   const points = [...Object.values(dates), today].map(dayNumber).filter((value): value is number => value !== null)
     .concat(segments.flatMap(segment => [Math.floor(segment.start), Math.ceil(segment.end)]));
@@ -313,7 +352,7 @@ function Timeline({ row, dates, today, source, projectionDrafts, onAddProjection
       <div className="timeline-panel">
         <header className="timeline-heading">
           <div><h3 id={titleId}>Commissioning timeline</h3><span className="project-label">{row.project || "Unspecified project"}</span></div>
-          <button type="button" className="outline-button" disabled={!history} onClick={() => setProjectionOpen(true)}>+ Add projected status</button>
+          <button type="button" className="outline-button" disabled={!history || projectionLoading} onClick={() => { setEditingProjection(undefined); setProjectionOpen(true); }}>+ Add projected status</button>
         </header>
         <time className="sr-only" dateTime={today}>Today, {formatDate(today)}</time>
         <div className="timeline-chart" aria-busy={loading}>
@@ -378,7 +417,7 @@ function Timeline({ row, dates, today, source, projectionDrafts, onAddProjection
             <span><i className="timeline-swatch status-colors purple5 projected" /> Projected</span>
           </div>
           <ul className="timeline-periods" aria-label="Consolidated status periods">
-            {segments.map(segment => (
+            {segments.filter(segment => !segment.projected).map(segment => (
               <li key={segment.start} className={"status-colors " + statusAppearance(segment.status)}>
                 <i className={"timeline-swatch" + (segment.projected ? " projected" : "")} aria-hidden="true" />
                 <strong>{segment.projected ? "Projected · " : ""}{segment.status}{segment.operational ? ` · ${segment.operational}` : ""}</strong>
@@ -386,8 +425,22 @@ function Timeline({ row, dates, today, source, projectionDrafts, onAddProjection
                 {segment.draft && <span className="timeline-draft-caption">Draft</span>}
               </li>
             ))}
+            {projectionPeriods.map(({ record, fields }, index) => (
+              <li key={record.$primaryKey ?? `draft-${record.draftId ?? index}`} className={"status-colors " + statusAppearance(fields.status)}>
+                <i className="timeline-swatch projected" aria-hidden="true" />
+                <button type="button" className="timeline-projection-edit" disabled={projectionLoading}
+                  onClick={() => void openProjection(record, fields)}
+                  aria-label={`Edit projected ${fields.status}, ${formatDate(fields.startDate)} to ${formatDate(fields.endDate)}`}>
+                  <strong>{fields.status}{fields.operational ? ` · ${fields.operational}` : ""}</strong><span aria-hidden="true">✎</span>
+                </button>
+                <span>{formatDate(fields.startDate)} – {formatDate(fields.endDate)}</span>
+                {record.draft && <span className="timeline-draft-caption">{projectionDrafts.find(draft => draft.id === record.draftId)?.projectionKey ? "Edited draft" : "Draft"}</span>}
+              </li>
+            ))}
           </ul>
         </>}
+        {projectionLoading && <p className="timeline-message" role="status">Loading projection…</p>}
+        {projectionError && <p className="projection-error" role="alert">{projectionError}</p>}
         <div id={markerDetailsId} className="timeline-marker-details" hidden={!activeMarker}>
           {activeMarker && <ol aria-label="Short status periods">
             {activeMarker.segments.map(segment => (
@@ -409,8 +462,12 @@ function Timeline({ row, dates, today, source, projectionDrafts, onAddProjection
         {history && !segments.length && <p className="timeline-message">No status periods to display.</p>}
       </div>
       {projectionOpen && <ProjectionEditor context={`${row.vin || row.title_ || row.vehicleId} · ${row.project}`}
-        history={historyWithDrafts} onClose={() => setProjectionOpen(false)} onApply={fields => {
-          onAddProjection(fields);
+        initial={editingProjection}
+        history={historyWithDrafts.filter(record => editingProjection?.id
+          ? record.draftId !== editingProjection.id
+          : !editingProjection?.historyKey || record.$primaryKey !== editingProjection.historyKey)}
+        onClose={() => setProjectionOpen(false)} onApply={fields => {
+          onApplyProjection(fields, editingProjection);
           setProjectionOpen(false);
         }} />}
     </section>
@@ -561,7 +618,7 @@ function normalizeVehicleIdentifier(value?: string): VehicleIdentifier {
   return value && Object.prototype.hasOwnProperty.call(IDENTIFIER_LABELS, value) ? value as VehicleIdentifier : "title_";
 }
 
-export function CommissioningWidget({ source, vehicleSource, statusHistorySource, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle,
+export function CommissioningWidget({ source, vehicleSource, statusHistorySource, projectionSource, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle,
   vehicleIdentifierReference, unfinishedOnlyReference, onVehicleIdentifierChange, onUnfinishedOnlyChange, onCommissioningSaved }: WidgetProps) {
   const [drafts, setDrafts] = useState(new Map<string, DateDraft>());
   const [projectionDrafts, setProjectionDrafts] = useState<ProjectionDraft[]>([]);
@@ -903,12 +960,14 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
     try {
       const result = await saveCommissioningChanges(operations,
         async operation => {
-          const edits = operation.kind === "projection"
+          const edits = operation.kind === "projectionEdit"
+            ? await client(editnProjectedStatus).applyAction(operation.parameters, { $returnEdits: true })
+            : operation.kind === "projection"
             ? await client(modifyVmVehicleManagementByProject).applyAction(operation.parameters, { $returnEdits: true })
             : await client(updateVehicleCommissioning).applyAction(operation.parameters, { $returnEdits: true });
           const hasEdits = edits.type === "edits" && edits.editedObjectTypes.length > 0;
-          if (operation.kind === "projection" && !hasEdits) {
-            throw new Error("Foundry did not confirm the projection was created.");
+          if ((operation.kind === "projection" || operation.kind === "projectionEdit") && !hasEdits) {
+            throw new Error("Foundry did not confirm the projection changes.");
           }
           if (hasEdits) persistedChanges = true;
         },
@@ -917,7 +976,7 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
       const savedComments = new Map<string, string | null>();
       const savedProjections = new Set<number>();
       for (const item of result.succeeded) {
-        if (item.kind === "projection") savedProjections.add(item.id);
+        if (item.kind === "projection" || item.kind === "projectionEdit") savedProjections.add(item.id);
         else if (item.kind === "project") savedProjects.set(item.row.key, item.row);
         else savedComments.set(item.row.vehicleKey, item.parameters.historic ?? null);
       }
@@ -1084,9 +1143,9 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
 
         {saveFeedback && <div className={`save-feedback${saveFeedback.failed.length ? " save-failed" : ""}`} role="status">
           <strong>{saveFeedback.message}</strong>
-          {saveFeedback.failed.length > 0 && <ul>{saveFeedback.failed.map(({ operation, message }) => <li key={`${operation.kind}-${operation.kind === "projection" ? operation.id : operation.row.key}`}>
+          {saveFeedback.failed.length > 0 && <ul>{saveFeedback.failed.map(({ operation, message }) => <li key={`${operation.kind}-${(operation.kind === "projection" || operation.kind === "projectionEdit") ? operation.id : operation.row.key}`}>
             <b>{vehicleIdentifierText(operation.row, identifier)} · {operation.kind === "comment" ? "Shared comment" : operation.row.project || "Unspecified project"}</b>
-            {operation.kind === "projection" && ` · ${operation.parameters.status} (${formatDate(operation.parameters.startDate)} – ${formatDate(operation.parameters.endDate)})`}: {message}
+            {(operation.kind === "projection" || operation.kind === "projectionEdit") && ` · ${operation.parameters.status} (${formatDate(operation.parameters.startDate)} – ${formatDate(operation.parameters.endDate)})`}: {message}
           </li>)}</ul>}
         </div>}
 
@@ -1237,9 +1296,14 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
                       </section>}</td></tr>
                       <tr className="detail-row" id={timelineId} hidden={!isExpanded}><td colSpan={8}>{isExpanded &&
                         <Timeline key={historyRevision} row={row} dates={dates} today={today} source={statusHistorySource}
-                          projectionDrafts={rowProjectionDrafts} onAddProjection={fields => {
-                            const id = ++nextProjectionId.current;
-                            setProjectionDrafts(previous => [...previous, { ...fields, id, row }]);
+                          projectionSource={projectionSource} projectionDrafts={rowProjectionDrafts} onApplyProjection={(fields, target) => {
+                            const id = target?.id || ++nextProjectionId.current;
+                            setProjectionDrafts(previous => {
+                              const next = previous.filter(draft => draft.id !== id);
+                              const base = target?.base;
+                              if (base && (Object.keys(base) as (keyof ProjectionFields)[]).every(field => base[field] === fields[field])) return next;
+                              return [...next, { ...target, ...fields, id, row }];
+                            });
                             setSaveFeedback(undefined);
                           }} />}
                       </td></tr>
@@ -1281,6 +1345,7 @@ function ConnectedCommissioning() {
   const vehicleSource = useMemo(() => client(VmVehicleManagementMain), []);
   const associationSource = useMemo(() => client(VehicleManagementByProjectTable1), []);
   const statusHistorySource = useMemo(() => client(VmVehiclesProjectHistorization), []);
+  const projectionSource = useMemo(() => client(VmVehicleProjectionByProject), []);
   const values = parameters.values;
   const sharedFilters: SharedFilters | undefined = ready ? {
     projects: values.selectedProjects, statuses: values.selectedStatuses,
@@ -1309,6 +1374,7 @@ function ConnectedCommissioning() {
       source={ready ? associationSource : undefined}
       vehicleSource={vehicleSource}
       statusHistorySource={statusHistorySource}
+      projectionSource={projectionSource}
       hostError={parameters.state === "failed" ? "Workshop parameters could not be loaded. Check the widget bindings." : undefined}
       sharedFilters={sharedFilters}
       onSharedFilterChange={updateSharedFilter}
