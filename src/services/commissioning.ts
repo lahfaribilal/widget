@@ -180,6 +180,7 @@ export interface ProjectionFields {
 }
 
 export interface ProjectionDraft extends ProjectionFields {
+  removed?: boolean;
   projectionKey?: string;
   historyKey?: string;
   base?: ProjectionFields;
@@ -188,6 +189,11 @@ export interface ProjectionDraft extends ProjectionFields {
 }
 
 export type SaveOperation = CommissioningSaveOperation | {
+  kind: "projectionDelete";
+  id: number;
+  row: CommissioningRow;
+  parameters: { project: string; projection: string };
+} | {
   kind: "projectionEdit";
   id: number;
   row: CommissioningRow;
@@ -397,7 +403,14 @@ export function projectionFieldsFromHistory(record: StatusHistoryRecord): Projec
 export function applyProjectionDrafts(history: readonly StatusHistoryRecord[], drafts: readonly ProjectionDraft[]): StatusHistoryRecord[] {
   const replaced = new Set(drafts.map(draft => draft.historyKey).filter(Boolean));
   return [...history.filter(record => !record.$primaryKey || !replaced.has(record.$primaryKey)),
-    ...drafts.map(draft => ({ ...previewProjection(draft), $primaryKey: draft.historyKey, draftId: draft.id }))];
+    ...drafts.filter(draft => !draft.removed).map(draft => ({ ...previewProjection(draft), $primaryKey: draft.historyKey, draftId: draft.id }))];
+}
+
+/** Undo restores an earlier edit, or clears the draft when only removal was staged. */
+export function undoProjectionRemoval(draft: ProjectionDraft): ProjectionDraft | undefined {
+  const base = draft.base;
+  if (base && (Object.keys(base) as (keyof ProjectionFields)[]).every(field => base[field] === draft[field])) return;
+  return { ...draft, removed: false };
 }
 
 export function validateProjection(fields: ProjectionFields, history: readonly StatusHistoryRecord[]):
@@ -1035,7 +1048,14 @@ export function buildSaveOperations(
     operations.push({ kind: "comment", row: draft.row, parameters });
   }
   // Save current-status edits first so they cannot close a newly added projection in this batch.
-  for (const { id, row, status, operational, startDate, endDate, projectionKey } of projections) {
+  // Release removed ranges before applying edits or additions that reuse their dates.
+  const orderedProjections = [...projections].sort((a, b) => Number(Boolean(b.removed)) - Number(Boolean(a.removed)));
+  for (const { id, row, status, operational, startDate, endDate, projectionKey, removed } of orderedProjections) {
+    if (removed) {
+      if (!projectionKey) continue;
+      operations.push({ kind: "projectionDelete", id, row, parameters: { project: row.key, projection: projectionKey } });
+      continue;
+    }
     const parameters = { project: row.key, status, startDate, endDate,
       operational: isFunctionalPartial(status) ? operational : "", currentUser: "" };
     operations.push(projectionKey

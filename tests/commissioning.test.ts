@@ -15,13 +15,51 @@ import {
   STATUS_ORDER, normalizeStatus, compareStatuses, expandStatusValues,
   consolidateStatusHistory, loadStatusHistory, type StatusHistoryRecord, type StatusHistorySource,
   layoutStatusSegments, statusBoundaryDate,
-  previewProjection, validateProjection, applyProjectionDrafts, projectionFieldsFromHistory, loadProjectionKey,
+  previewProjection, validateProjection, applyProjectionDrafts, projectionFieldsFromHistory, loadProjectionKey, undoProjectionRemoval,
   type ProjectionSource, type ProjectionDraft,
   loadVehicleComment, projectValues, saveCommissioningChanges, validateProjectDraft,
   type CommissioningDates, type CommissioningRow, type ProjectRecord, type PopulationCondition, type PopulationSource,
 } from "../src/services/commissioning.ts";
 
 const today = "2026-12-03";
+
+test("staged removal restores recorded history and Undo preserves earlier edits", () => {
+  const projected: StatusHistoryRecord = { $primaryKey: "gantt", status: "Workshop Activities",
+    hitorizationSource: "Timeline_view Projection", startDateProjection: "2027-02-15", endDateProjection: "2027-02-16" };
+  const recorded: StatusHistoryRecord = { status: "Customer Usage", hitorizationSource: "TimeLine_View", statusStartTime: "2027-02-14T00:00:00Z" };
+  const base = projectionFieldsFromHistory(projected)!;
+  const removal: ProjectionDraft = { ...base, id: 1, row: row("association"), projectionKey: "projection",
+    historyKey: "gantt", base, removed: true };
+  const history = [recorded, projected];
+  assert.deepEqual(applyProjectionDrafts(history, [removal]), [recorded]);
+  const segments = consolidateStatusHistory(applyProjectionDrafts(history, [removal]),
+    dates({ comInReal: "2027-02-14" }), "2027-02-17");
+  assert.equal(segments.length, 1);
+  assert.equal(segments[0]?.status, "Customer Usage");
+  assert.equal(undoProjectionRemoval(removal), undefined);
+  const restored = undoProjectionRemoval({ ...removal, status: "Blocking Point" });
+  assert.equal(restored?.removed, false);
+  assert.equal(restored?.status, "Blocking Point");
+  assert.deepEqual(applyProjectionDrafts(history, []), history);
+});
+
+test("deletions save before reused ranges, omit unsaved removals, and retain failed operations", async () => {
+  const base = { status: "Workshop Activities", operational: "", startDate: "2027-02-15", endDate: "2027-02-16" };
+  const operations = buildSaveOperations(new Map(), new Map(), [
+    { ...base, id: 1, row: row("association") },
+    { ...base, id: 2, row: row("association"), projectionKey: "selected-projection", historyKey: "gantt", removed: true },
+    { ...base, id: 3, row: row("association"), removed: true },
+  ]);
+  assert.equal(operations.length, 2);
+  assert.equal(operations[0]?.kind, "projectionDelete");
+  assert.deepEqual(operations[0]?.parameters, { project: "association", projection: "selected-projection" });
+  assert.equal(operations[1]?.kind, "projection");
+  const result = await saveCommissioningChanges(operations, async operation => {
+    if (operation.kind === "projectionDelete") throw new Error("Permission denied");
+  });
+  assert.equal(result.failed[0]?.operation, operations[0]);
+  assert.equal(result.succeeded[0], operations[1]);
+});
 
 test("editing a projection replaces its full range and validates against other projections", () => {
   const original: StatusHistoryRecord = { $primaryKey: "gantt-1", status: "Commissioning Phase 3",

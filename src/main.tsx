@@ -1,6 +1,6 @@
 import { createRoot } from "react-dom/client";
 import {
-  editnProjectedStatus, modifyVmVehicleManagementByProject, updateVehicleCommissioning, VehicleManagementByProjectTable1,
+  deleteProjectedStatus, editnProjectedStatus, modifyVmVehicleManagementByProject, updateVehicleCommissioning, VehicleManagementByProjectTable1,
   VmVehicleManagementMain, VmVehiclesProjectHistorization, VmVehicleProjectionByProject,
 } from "@custom-widget/sdk";
 import { FoundryWidget, useFoundryWidgetContext } from "@osdk/widget.client-react";
@@ -12,7 +12,7 @@ import {
   dayNumber, editDateDraft, formatDate, loadPopulationPage, loadPopulationOptions,
   consolidateStatusHistory, loadStatusHistory, type StatusHistoryRecord, type StatusHistorySource,
   layoutStatusSegments, statusBoundaryDate, STATUS_MARKER_WIDTH,
-  applyProjectionDrafts, loadProjectionKey, projectionFieldsFromHistory, type ProjectionSource, validateProjection, type ProjectionDraft, type ProjectionFields,
+  undoProjectionRemoval, applyProjectionDrafts, loadProjectionKey, projectionFieldsFromHistory, type ProjectionSource, validateProjection, type ProjectionDraft, type ProjectionFields,
   loadPopulationCounts, localToday, populationFilterKey, IDENTIFIER_LABELS, vehicleIdentifierText,
   CHARACTERISTIC_FIELDS, CHARACTERISTIC_LABELS, createCharacteristicOptionsLoader, type CharacteristicOptions,
   buildSaveOperations, changedProjectFields, editCommentDraft, editStatusDraft, isFunctionalPartial,
@@ -148,7 +148,8 @@ function DateCell({ field, value, changed, error, context, today, onChange }: {
   );
 }
 
-function ProjectionEditor({ context, history, initial, onApply, onClose }: {
+function ProjectionEditor({ context, history, initial, onApply, onRemove, onClose }: {
+  onRemove?: () => void;
   initial?: ProjectionFields;
   context: string;
   history: readonly StatusHistoryRecord[];
@@ -227,6 +228,7 @@ function ProjectionEditor({ context, history, initial, onApply, onClose }: {
         <p className="projection-note">Both dates are included. Apply previews the projection. Save changes confirms it.</p>
         {error && <p className="projection-error" id={errorId} role="alert">{error.message}</p>}
         <footer className="projection-actions">
+          {onRemove && <button type="button" className="projection-remove" onClick={onRemove}>Remove projection</button>}
           <button type="button" className="outline-button" onClick={onClose}>Cancel</button>
           <button type="button" className="primary-button" onClick={apply}>Apply</button>
         </footer>
@@ -235,14 +237,17 @@ function ProjectionEditor({ context, history, initial, onApply, onClose }: {
   );
 }
 
-function Timeline({ row, dates, today, source, projectionSource, projectionDrafts, onApplyProjection }: {
+function Timeline({ row, dates, today, source, projectionSource, projectionDrafts, onApplyProjection, onRemoveProjection, onUndoRemoval }: {
   projectionSource?: ProjectionSource;
   row: CommissioningRow; dates: CommissioningDates; today: string; source?: StatusHistorySource;
   projectionDrafts: readonly ProjectionDraft[];
   onApplyProjection: (fields: ProjectionFields, target?: ProjectionDraft) => void;
+  onRemoveProjection: (target: ProjectionDraft) => void;
+  onUndoRemoval: (id: number) => void;
 }) {
   const titleId = useId();
   const markerDetailsId = useId();
+  const addProjectionButton = useRef<HTMLButtonElement>(null);
   const statusLane = useRef<HTMLDivElement>(null);
   const [laneWidth, setLaneWidth] = useState(0);
   const [selectedMarker, setSelectedMarker] = useState<number>();
@@ -355,7 +360,7 @@ function Timeline({ row, dates, today, source, projectionSource, projectionDraft
       <div className="timeline-panel">
         <header className="timeline-heading">
           <div><h3 id={titleId}>Commissioning timeline</h3><span className="project-label">{row.project || "Unspecified project"}</span></div>
-          <button type="button" className="outline-button" disabled={!history || projectionLoading} onClick={() => { setEditingProjection(undefined); setProjectionOpen(true); }}>+ Add projected status</button>
+          <button ref={addProjectionButton} type="button" className="outline-button" disabled={!history || projectionLoading} onClick={() => { setEditingProjection(undefined); setProjectionOpen(true); }}>+ Add projected status</button>
         </header>
         <time className="sr-only" dateTime={today}>Today, {formatDate(today)}</time>
         <div className="timeline-chart" aria-busy={loading}>
@@ -442,6 +447,20 @@ function Timeline({ row, dates, today, source, projectionSource, projectionDraft
             ))}
           </ul>
         </>}
+        {projectionDrafts.some(draft => draft.removed) && <ul className="timeline-pending-removals" aria-label="Pending projection removals">
+          {projectionDrafts.filter(draft => draft.removed).map(draft => (
+            <li key={draft.id}>
+              <div><strong>{draft.status}</strong><span>{formatDate(draft.startDate)} – {formatDate(draft.endDate)} · Removal pending Save changes</span></div>
+              <button type="button" className="outline-button" onClick={() => {
+                const issue = validateProjection(draft, historyWithDrafts);
+                if (issue) { setProjectionError(`Cannot undo removal. ${issue.message}`); return; }
+                setProjectionError("");
+                onUndoRemoval(draft.id);
+                addProjectionButton.current?.focus();
+              }}>Undo</button>
+            </li>
+          ))}
+        </ul>}
         {projectionLoading && <p className="timeline-message" role="status">Loading projection…</p>}
         {projectionError && <p className="projection-error" role="alert">{projectionError}</p>}
         <div id={markerDetailsId} className="timeline-marker-details" hidden={!activeMarker}>
@@ -466,6 +485,12 @@ function Timeline({ row, dates, today, source, projectionSource, projectionDraft
       </div>
       {projectionOpen && <ProjectionEditor context={`${row.vin || row.title_ || row.vehicleId} · ${row.project}`}
         initial={editingProjection}
+        onRemove={editingProjection ? () => {
+          onRemoveProjection(editingProjection);
+          setProjectionError("");
+          setProjectionOpen(false);
+          requestAnimationFrame(() => addProjectionButton.current?.focus());
+        } : undefined}
         history={historyWithDrafts.filter(record => editingProjection?.id
           ? record.draftId !== editingProjection.id
           : !editingProjection?.historyKey || record.$primaryKey !== editingProjection.historyKey)}
@@ -963,13 +988,15 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
     try {
       const result = await saveCommissioningChanges(operations,
         async operation => {
-          const edits = operation.kind === "projectionEdit"
+          const edits = operation.kind === "projectionDelete"
+            ? await client(deleteProjectedStatus).applyAction(operation.parameters, { $returnEdits: true })
+            : operation.kind === "projectionEdit"
             ? await client(editnProjectedStatus).applyAction(operation.parameters, { $returnEdits: true })
             : operation.kind === "projection"
             ? await client(modifyVmVehicleManagementByProject).applyAction(operation.parameters, { $returnEdits: true })
             : await client(updateVehicleCommissioning).applyAction(operation.parameters, { $returnEdits: true });
           const hasEdits = edits.type === "edits" && edits.editedObjectTypes.length > 0;
-          if ((operation.kind === "projection" || operation.kind === "projectionEdit") && !hasEdits) {
+          if ((operation.kind === "projection" || operation.kind === "projectionEdit" || operation.kind === "projectionDelete") && !hasEdits) {
             throw new Error("Foundry did not confirm the projection changes.");
           }
           if (hasEdits) persistedChanges = true;
@@ -979,7 +1006,7 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
       const savedComments = new Map<string, string | null>();
       const savedProjections = new Set<number>();
       for (const item of result.succeeded) {
-        if (item.kind === "projection" || item.kind === "projectionEdit") savedProjections.add(item.id);
+        if (item.kind === "projection" || item.kind === "projectionEdit" || item.kind === "projectionDelete") savedProjections.add(item.id);
         else if (item.kind === "project") savedProjects.set(item.row.key, item.row);
         else savedComments.set(item.row.vehicleKey, item.parameters.historic ?? null);
       }
@@ -1146,8 +1173,9 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
 
         {saveFeedback && <div className={`save-feedback${saveFeedback.failed.length ? " save-failed" : ""}`} role="status">
           <strong>{saveFeedback.message}</strong>
-          {saveFeedback.failed.length > 0 && <ul>{saveFeedback.failed.map(({ operation, message }) => <li key={`${operation.kind}-${(operation.kind === "projection" || operation.kind === "projectionEdit") ? operation.id : operation.row.key}`}>
+          {saveFeedback.failed.length > 0 && <ul>{saveFeedback.failed.map(({ operation, message }) => <li key={`${operation.kind}-${(operation.kind === "projection" || operation.kind === "projectionEdit" || operation.kind === "projectionDelete") ? operation.id : operation.row.key}`}>
             <b>{vehicleIdentifierText(operation.row, identifier)} · {operation.kind === "comment" ? "Shared comment" : operation.row.project || "Unspecified project"}</b>
+            {operation.kind === "projectionDelete" && " · Remove projection"}
             {(operation.kind === "projection" || operation.kind === "projectionEdit") && ` · ${operation.parameters.status} (${formatDate(operation.parameters.startDate)} – ${formatDate(operation.parameters.endDate)})`}: {message}
           </li>)}</ul>}
         </div>}
@@ -1307,6 +1335,20 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
                               if (base && (Object.keys(base) as (keyof ProjectionFields)[]).every(field => base[field] === fields[field])) return next;
                               return [...next, { ...target, ...fields, id, row }];
                             });
+                            setSaveFeedback(undefined);
+                          }} onRemoveProjection={target => {
+                            const id = target.id || ++nextProjectionId.current;
+                            setProjectionDrafts(previous => {
+                              const next = previous.filter(draft => draft.id !== target.id);
+                              return target.projectionKey ? [...next, { ...target, id, removed: true }] : next;
+                            });
+                            setSaveFeedback(undefined);
+                          }} onUndoRemoval={id => {
+                            setProjectionDrafts(previous => previous.flatMap(draft => {
+                              if (draft.id !== id) return [draft];
+                              const restored = undoProjectionRemoval(draft);
+                              return restored ? [restored] : [];
+                            }));
                             setSaveFeedback(undefined);
                           }} />}
                       </td></tr>
