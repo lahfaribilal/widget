@@ -181,21 +181,21 @@ function ProjectionEditor({ context, history, initial, onApply, onClose }: {
     setError(undefined);
   }
 
+  function apply() {
+    const issue = validateProjection(fields, history);
+    if (issue) {
+      setError(issue);
+      dialog.current?.querySelector<HTMLElement>(`[name="${issue.field}"]`)?.focus();
+      return;
+    }
+    onApply(fields);
+  }
+
   return (
     <dialog ref={dialog} className="projection-dialog" aria-labelledby={titleId}
       onCancel={event => { event.preventDefault(); onClose(); }}>
       <header><h3 id={titleId}>{initial ? "Edit" : "Add"} projected status</h3><p>{context}</p></header>
-      <form className="projection-form" noValidate onSubmit={event => {
-        event.preventDefault();
-        const issue = validateProjection(fields, history);
-        if (issue) {
-          setError(issue);
-          const control = event.currentTarget.elements.namedItem(issue.field);
-          if (control instanceof HTMLElement) control.focus();
-          return;
-        }
-        onApply(fields);
-      }}>
+      <form className="projection-form" noValidate onSubmit={event => event.preventDefault()}>
         <div className="projection-fields">
           <label className="projection-wide-field">Status
             <select ref={statusInput} name="status" value={fields.status}
@@ -209,7 +209,10 @@ function ProjectionEditor({ context, history, initial, onApply, onClose }: {
             <label key={field}>{field === "startDate" ? "Start date" : "End date"}
               <input type="date" name={field} value={fields[field]}
                 aria-invalid={error?.field === field} aria-describedby={error?.field === field ? errorId : undefined}
-                onChange={event => edit(field, event.target.value)} required />
+                onChange={event => edit(field, event.target.value)}
+                onKeyDown={event => {
+                  if (event.key === "Enter") { event.preventDefault(); apply(); }
+                }} required />
             </label>
           ))}
           {partial && <label className="projection-wide-field">% Operational
@@ -225,7 +228,7 @@ function ProjectionEditor({ context, history, initial, onApply, onClose }: {
         {error && <p className="projection-error" id={errorId} role="alert">{error.message}</p>}
         <footer className="projection-actions">
           <button type="button" className="outline-button" onClick={onClose}>Cancel</button>
-          <button type="submit" className="primary-button">Apply</button>
+          <button type="button" className="primary-button" onClick={apply}>Apply</button>
         </footer>
       </form>
     </dialog>
