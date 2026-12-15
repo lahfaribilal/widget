@@ -32,6 +32,12 @@ export class VehicleManagementFunctions {
       throw new UserFacingError("The association is missing its vehicle or project reference.");
     }
 
+    // Match the widget's legacy aliases while retaining catalogue validation.
+    function statusKey(value: string): string {
+      const key = value.trim().replace(/\s+/g, " ").replace(/\s*\/\s*/g, "/").toLowerCase();
+      return key === "shipment" ? "in transit/shipment" : key;
+    }
+
     const selectedStatus = status?.trim();
     if (!selectedStatus) throw new UserFacingError("Select a projected status.");
     if (!startDate || !endDate) throw new UserFacingError("Enter both projection dates.");
@@ -46,9 +52,7 @@ export class VehicleManagementFunctions {
     const percentage = isPartial ? operational : undefined;
 
     const [allowedStatuses, projections, projectionHistory] = await Promise.all([
-      Objects.search().hiddenVehicleManagementDropdownMapping()
-        .filter(row => row.newStatus.exactMatch(selectedStatus))
-        .orderBy(row => row.newStatus.asc()).takeAsync(1),
+      Objects.search().hiddenVehicleManagementDropdownMapping().allAsync(),
       Objects.search().vmVehicleProjectionByProject()
         .filter(row => row.projectPk.exactMatch(projectKey))
         .allAsync(),
@@ -62,7 +66,9 @@ export class VehicleManagementFunctions {
         ))
         .allAsync(),
     ]);
-    if (!allowedStatuses.length) throw new UserFacingError("The selected project status is not allowed.");
+    if (!allowedStatuses.some(row => row.newStatus && statusKey(row.newStatus) === statusKey(selectedStatus))) {
+      throw new UserFacingError("The selected project status is not allowed.");
+    }
 
     // Older Gantt entries can lack an association key. A populated key takes precedence.
     const historyById = new Map<string, VmVehiclesProjectHistorization>();
@@ -153,6 +159,12 @@ export class VehicleManagementFunctions {
       throw new UserFacingError("Select a projection with linked history for this vehicle and project.");
     }
 
+    // Match the widget's legacy aliases while retaining catalogue validation.
+    function statusKey(value: string): string {
+      const key = value.trim().replace(/\s+/g, " ").replace(/\s*\/\s*/g, "/").toLowerCase();
+      return key === "shipment" ? "in transit/shipment" : key;
+    }
+
     const selectedStatus = status?.trim();
     if (!selectedStatus) throw new UserFacingError("Select a projected status.");
     if (!startDate || !endDate) throw new UserFacingError("Enter both projection dates.");
@@ -166,9 +178,7 @@ export class VehicleManagementFunctions {
     const percentage = isPartial ? operational : undefined;
 
     const [allowedStatuses, projections, projectionHistory, linkedProjections] = await Promise.all([
-      Objects.search().hiddenVehicleManagementDropdownMapping()
-        .filter(row => row.newStatus.exactMatch(selectedStatus))
-        .orderBy(row => row.newStatus.asc()).takeAsync(1),
+      Objects.search().hiddenVehicleManagementDropdownMapping().allAsync(),
       Objects.search().vmVehicleProjectionByProject()
         .filter(row => row.projectPk.exactMatch(projectKey))
         .allAsync(),
@@ -185,7 +195,9 @@ export class VehicleManagementFunctions {
         .filter(row => row.historyRecordId.exactMatch(historyId))
         .orderBy(row => row.historyRecordId.asc()).takeAsync(2),
     ]);
-    if (!allowedStatuses.length) throw new UserFacingError("The selected project status is not allowed.");
+    if (!allowedStatuses.some(row => row.newStatus && statusKey(row.newStatus) === statusKey(selectedStatus))) {
+      throw new UserFacingError("The selected project status is not allowed.");
+    }
 
     const historyById = new Map<string, VmVehiclesProjectHistorization>();
     for (const record of projectionHistory) {

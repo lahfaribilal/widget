@@ -47,7 +47,7 @@ function fixture() {
     },
     Objects: {
       search: () => ({
-        hiddenVehicleManagementDropdownMapping: () => query(["Blocking point", "Functional Partial"].map(newStatus => ({ newStatus }))),
+        hiddenVehicleManagementDropdownMapping: () => query(["Blocking point", "Functional Partial", "Shipment"].map(newStatus => ({ newStatus }))),
         vmVehicleProjectionByProject: () => query(projections),
         vmVehiclesProjectHistorization: () => query(histories),
       }),
@@ -199,4 +199,19 @@ test("edit and delete reject links to original history or a shared projection en
   await assert.rejects(f.remove(projection), /unique linked Gantt entry/);
   assert.deepEqual(f.histories, [f.recorded, history]);
   assert.equal(f.association.modificationTimestamp, undefined);
+});
+
+
+test("add and edit accept canonical dropdown labels backed by legacy catalogue variants", async () => {
+  const f = fixture();
+  await f.add("2027-02-15", "2027-02-16", "In transit / Shipment");
+  assert.equal(f.created[0].actionStatus, "In transit / Shipment");
+  assert.equal(f.created[1].status, "In transit / Shipment");
+  const { projection, history } = f.seedProjection("target", "2027-03-01", "2027-03-02");
+  for (const status of ["In transit / Shipment", " IN TRANSIT/SHIPMENT ", "Blocking Point"]) {
+    await f.edit(projection, "2027-03-01", "2027-03-02", status);
+    assert.equal(projection.actionStatus, status.trim());
+    assert.equal(history.status, status.trim());
+  }
+  await assert.rejects(f.edit(projection, "2027-03-01", "2027-03-02", "Unknown"), /not allowed/);
 });
