@@ -25,3 +25,9 @@ Bind a new **Add projected status** Action to `addProjectedStatus`. Require `pro
 The expected Foundry preview shows the new projection and its linked Gantt entry, plus the association timestamp update. Check a one-day projection, one with a shared boundary that must fail, and one that overlays a recorded status. The source events and current status are preserved. Verify the new entry in any backend consolidation/reporting consumer before release. The existing current-status Action can close an active projection, so also verify that sequence before enabling both flows together.
 
 Run the isolated checks with `node --test utils/add-projected-status.test.mjs`.
+
+## Edit and remove projected status
+
+The same class exposes `editProjectedStatus(project, projection, status, startDate, endDate, operational?, currentUser?)` and `deleteProjectedStatus(project, projection)`. Pass the association and the selected projection as object references. Publish each method behind its own Action with the existing Vehicle Management permissions and snapshot isolation.
+
+Edit validates the inclusive range against other projections and updates the selected projection and its linked Gantt entry. Remove deletes that pair. Both update the association's modification timestamp and preserve its current status and source history. An older projection may cover a gap where the legacy Action previously deleted recorded intervals. Check that case in Foundry.

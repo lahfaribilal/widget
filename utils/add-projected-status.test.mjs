@@ -63,7 +63,27 @@ function fixture() {
   const functions = runInNewContext(source + "\nnew VehicleManagementFunctions()", context);
   const add = (start, end, status = "Blocking point", percentage, user) =>
     functions.addProjectedStatus(association, status, date(start), date(end), percentage, user);
-  return { add, association, recorded, histories, projections, created, links, now };
+  const edit = (projection, start, end, status = "Blocking point", percentage, user) =>
+    functions.editProjectedStatus(association, projection, status, date(start), date(end), percentage, user);
+  const remove = projection => functions.deleteProjectedStatus(association, projection);
+  function seedProjection(id, start, end) {
+    const history = {
+      primaryKey_: id + "-gantt", projectPk: association.pk, vehiclePk: association.pkLink,
+      projectConcerned: association.projectConecned, hitorizationSource: "Timeline_view Projection",
+      status: "Functional Partial", operational: "25%", startDateProjection: date(start), endDateProjection: date(end),
+      creator: "original-author", user: "original-author",
+      delete() { histories.splice(histories.indexOf(this), 1); },
+    };
+    const projection = {
+      primaryKey_: id, projectPk: association.pk, historyRecordId: history.primaryKey_,
+      actionStatus: history.status, opertional: history.operational, startDate: date(start), endDate: date(end),
+      creator: "original-author", delete() { projections.splice(projections.indexOf(this), 1); },
+    };
+    projections.push(projection);
+    histories.push(history);
+    return { projection, history };
+  }
+  return { add, edit, remove, seedProjection, association, recorded, histories, projections, created, links, now };
 }
 
 test("creates the projection and its linked full-day Gantt entry without rewriting current status or history", async () => {
@@ -128,4 +148,55 @@ test("rejects reversed dates, invalid operational percentages, and unknown statu
   assert.equal(f.created.length, 0);
   await f.add("2027-01-04", "2027-01-04");
   assert.equal(f.created.length, 2);
+});
+
+test("edit excludes itself from overlap, rejects a neighbor's shared day, and updates both records in place", async () => {
+  const f = fixture();
+  const { projection, history } = f.seedProjection("target", "2026-12-07", "2026-12-08");
+  const other = f.seedProjection("other", "2026-12-10", "2026-12-11");
+  await assert.rejects(f.edit(projection, "2026-12-08", "2026-12-10"), /already exists/);
+  assert.equal(projection.actionStatus, "Functional Partial");
+  assert.equal(history.modificationTimestamp, undefined);
+  assert.equal(f.association.modificationTimestamp, undefined);
+
+  await f.edit(projection, "2026-12-08", "2026-12-09", "Blocking point", undefined, "editor");
+  assert.equal(projection.actionStatus, "Blocking point");
+  assert.equal(history.status, "Blocking point");
+  assert.equal(history.statusStartTime.toISOString(), "2026-12-08T00:00:00.000Z");
+  assert.equal(history.statusEndTime.toISOString(), "2026-12-10T00:00:00.000Z");
+  assert.equal(projection.opertional, undefined);
+  assert.equal(history.operational, undefined);
+  assert.equal(history.user, "editor");
+  assert.equal(history.creator, "original-author");
+  assert.equal(projection.historyRecordId, history.primaryKey_);
+  assert.equal(other.history.status, "Functional Partial");
+  assert.equal(f.association.status, "Customer Usage");
+  assert.equal(f.histories[0], f.recorded);
+  assert.equal(f.created.length, 0);
+});
+
+test("delete removes the selected projection and its legacy linked Gantt entry only", async () => {
+  const f = fixture();
+  const { projection, history } = f.seedProjection("target", "2026-12-07", "2026-12-08");
+  const other = f.seedProjection("other", "2026-12-10", "2026-12-11");
+  history.projectPk = undefined;
+  await f.remove(projection);
+  assert.deepEqual(f.projections, [other.projection]);
+  assert.deepEqual(f.histories, [f.recorded, other.history]);
+  assert.equal(f.association.status, "Customer Usage");
+  assert.equal(f.association.modificationTimestamp, f.now);
+});
+
+test("edit and delete reject links to original history or a shared projection entry without writing", async () => {
+  const f = fixture();
+  const { projection, history } = f.seedProjection("target", "2026-12-07", "2026-12-08");
+  projection.historyRecordId = f.recorded.primaryKey_;
+  await assert.rejects(f.edit(projection, "2026-12-07", "2026-12-08"), /unique linked Gantt entry/);
+  await assert.rejects(f.remove(projection), /unique linked Gantt entry/);
+  projection.historyRecordId = history.primaryKey_;
+  f.projections.push({ primaryKey_: "other-projection", projectPk: "another-association", historyRecordId: history.primaryKey_ });
+  await assert.rejects(f.edit(projection, "2026-12-07", "2026-12-08"), /unique linked Gantt entry/);
+  await assert.rejects(f.remove(projection), /unique linked Gantt entry/);
+  assert.deepEqual(f.histories, [f.recorded, history]);
+  assert.equal(f.association.modificationTimestamp, undefined);
 });

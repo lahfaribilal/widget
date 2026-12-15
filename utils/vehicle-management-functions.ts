@@ -132,4 +132,148 @@ export class VehicleManagementFunctions {
     // With Action snapshot isolation, concurrent adds for this association conflict and revalidate on retry.
     project.modificationTimestamp = now;
   }
+
+  @Edits(VehicleManagementByProjectTable1, VmVehicleProjectionByProject, VmVehiclesProjectHistorization)
+  @OntologyEditFunction()
+  public async editProjectedStatus(
+    project: VehicleManagementByProjectTable1,
+    projection: VmVehicleProjectionByProject,
+    status: string,
+    startDate: LocalDate,
+    endDate: LocalDate,
+    operational?: string,
+    currentUser?: string,
+  ): Promise<void> {
+    const projectKey = project.pk;
+    const vehicleKey = project.pkLink;
+    const projectName = project.projectConecned;
+    const historyId = projection.historyRecordId;
+    const source = "Timeline_view Projection";
+    if (!projectKey || !vehicleKey || !projectName || projection.projectPk !== projectKey || !historyId) {
+      throw new UserFacingError("Select a projection with linked history for this vehicle and project.");
+    }
+
+    const selectedStatus = status?.trim();
+    if (!selectedStatus) throw new UserFacingError("Select a projected status.");
+    if (!startDate || !endDate) throw new UserFacingError("Enter both projection dates.");
+    const startDay = startDate.toJsDate().getTime();
+    const endDay = endDate.toJsDate().getTime();
+    if (endDay < startDay) throw new UserFacingError("End date must be on or after start date.");
+    const isPartial = selectedStatus.toLowerCase() === "functional partial";
+    if (isPartial && (!operational || !["25%", "50%", "75%"].includes(operational))) {
+      throw new UserFacingError("Functional Partial requires 25%, 50%, or 75% Operational.");
+    }
+    const percentage = isPartial ? operational : undefined;
+
+    const [allowedStatuses, projections, projectionHistory, linkedProjections] = await Promise.all([
+      Objects.search().hiddenVehicleManagementDropdownMapping()
+        .filter(row => row.newStatus.exactMatch(selectedStatus))
+        .orderBy(row => row.newStatus.asc()).takeAsync(1),
+      Objects.search().vmVehicleProjectionByProject()
+        .filter(row => row.projectPk.exactMatch(projectKey))
+        .allAsync(),
+      Objects.search().vmVehiclesProjectHistorization()
+        .filter(row => Filters.and(
+          row.hitorizationSource.exactMatch(source),
+          Filters.or(
+            row.projectPk.exactMatch(projectKey),
+            Filters.and(row.vehiclePk.exactMatch(vehicleKey), row.projectConcerned.exactMatch(projectName)),
+          ),
+        ))
+        .allAsync(),
+      Objects.search().vmVehicleProjectionByProject()
+        .filter(row => row.historyRecordId.exactMatch(historyId))
+        .orderBy(row => row.historyRecordId.asc()).takeAsync(2),
+    ]);
+    if (!allowedStatuses.length) throw new UserFacingError("The selected project status is not allowed.");
+
+    const historyById = new Map<string, VmVehiclesProjectHistorization>();
+    for (const record of projectionHistory) {
+      if (!record.projectPk || record.projectPk === projectKey) historyById.set(record.primaryKey_, record);
+    }
+    const history = historyById.get(historyId);
+    if (!history || linkedProjections.length !== 1 || linkedProjections[0].primaryKey_ !== projection.primaryKey_) {
+      throw new UserFacingError("The projection does not have a unique linked Gantt entry for this association.");
+    }
+    historyById.delete(historyId);
+
+    function calendarDay(date?: LocalDate, legacyTime?: Timestamp): number | undefined {
+      return date?.toJsDate().getTime() ?? legacyTime?.toJsDate().setUTCHours(0, 0, 0, 0);
+    }
+
+    function checkOverlap(first?: number, last?: number): void {
+      if (first === undefined || last === undefined || last < first) {
+        throw new UserFacingError("An existing projection has missing or invalid dates.");
+      }
+      if (startDay <= last && first <= endDay) {
+        throw new UserFacingError("A projection already exists on the selected dates for this vehicle and project.");
+      }
+    }
+
+    for (const other of projections) {
+      if (other.primaryKey_ === projection.primaryKey_) continue;
+      const linked = other.historyRecordId ? historyById.get(other.historyRecordId) : undefined;
+      checkOverlap(
+        calendarDay(other.startDate ?? linked?.startDateProjection, linked?.statusStartTime),
+        calendarDay(other.endDate ?? linked?.endDateProjection, linked?.statusEndTime),
+      );
+      if (linked) historyById.delete(linked.primaryKey_);
+    }
+    for (const record of historyById.values()) {
+      checkOverlap(
+        calendarDay(record.startDateProjection, record.statusStartTime),
+        calendarDay(record.endDateProjection, record.statusEndTime),
+      );
+    }
+
+    const now = Timestamp.now();
+    projection.actionStatus = selectedStatus;
+    projection.startDate = startDate;
+    projection.endDate = endDate;
+    projection.opertional = percentage;
+
+    // Populate the association key on legacy entries found by vehicle and project name.
+    history.projectPk = projectKey;
+    history.status = selectedStatus;
+    history.operational = percentage;
+    history.startDateProjection = startDate;
+    history.endDateProjection = endDate;
+    history.statusStartTime = Timestamp.fromJsDate(startDate.toJsDate());
+    history.statusEndTime = Timestamp.fromJsDate(endDate.plusDays(1).toJsDate());
+    history.modificationTimestamp = now;
+    if (currentUser?.trim()) history.user = currentUser;
+    project.modificationTimestamp = now;
+  }
+
+  @Edits(VehicleManagementByProjectTable1, VmVehicleProjectionByProject, VmVehiclesProjectHistorization)
+  @OntologyEditFunction()
+  public async deleteProjectedStatus(
+    project: VehicleManagementByProjectTable1,
+    projection: VmVehicleProjectionByProject,
+  ): Promise<void> {
+    const projectKey = project.pk;
+    const historyId = projection.historyRecordId;
+    if (!projectKey || !project.pkLink || !project.projectConecned || projection.projectPk !== projectKey || !historyId) {
+      throw new UserFacingError("Select a projection with linked history for this vehicle and project.");
+    }
+
+    const [histories, linkedProjections] = await Promise.all([
+      Objects.search().vmVehiclesProjectHistorization()
+        .filter(row => row.primaryKey_.exactMatch(historyId)).allAsync(),
+      Objects.search().vmVehicleProjectionByProject()
+        .filter(row => row.historyRecordId.exactMatch(historyId))
+        .orderBy(row => row.historyRecordId.asc()).takeAsync(2),
+    ]);
+    const history = histories[0];
+    const sameAssociation = history?.projectPk ? history.projectPk === projectKey
+      : history?.vehiclePk === project.pkLink && history?.projectConcerned === project.projectConecned;
+    if (histories.length !== 1 || !history || history.hitorizationSource !== "Timeline_view Projection" || !sameAssociation
+      || linkedProjections.length !== 1 || linkedProjections[0].primaryKey_ !== projection.primaryKey_) {
+      throw new UserFacingError("The projection does not have a unique linked Gantt entry for this association.");
+    }
+
+    history.delete();
+    projection.delete();
+    project.modificationTimestamp = Timestamp.now();
+  }
 }
