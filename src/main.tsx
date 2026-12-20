@@ -18,18 +18,24 @@ import {
   buildSaveOperations, changedProjectFields, editCommentDraft, editStatusDraft, isFunctionalPartial,
   STATUS_ORDER, normalizeStatus, compareStatuses, expandStatusValues, loadVehicleComment, OPERATIONAL_VALUES, projectValues, saveCommissioningChanges,
   SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection, syncSharedFilters,
-  readSharedFilterState, filtersFromSharedState, patchSharedFilterState, filterValueLabel, loadSharedUsageOptions, type UsageSource,
+  readSharedFilterState, filtersFromSharedState, patchSharedFilterState, additionalSharedChoiceState, filterValueLabel, loadSharedUsageOptions, type UsageSource,
   type SharedFilters, type SharedFilterField,
   validateProjectDraft, type CommentDraft, type SaveFailure,
   type CommissioningDates, type CommissioningRow, type DateDraft,
   type DateField, type FilterOption, type PopulationFilters, type PopulationSource,
   type PopulationCounts, type PopulationOptions, type VehicleSource, type VehicleIdentifier,
 } from "./services/commissioning.js";
+import { resolveScope as resolveSharedChoiceScope, parseState as parseChoiceState, LINKS, type Scope as SharedChoiceScope } from "./services/shared-filter-scope.js";
 import "./widget.css";
 
 interface WidgetProps {
   source?: PopulationSource;
   choiceSource?: PopulationSource;
+  choiceVehicleSource?: VehicleSource;
+  usageChoiceVehicles?: VehicleSource;
+  choiceScopeError?: string;
+  choiceScopeLoading?: boolean;
+  onRetryChoiceScope?: () => void;
   sharedStateReference?: string;
   onFiltersChange?: (previous: PopulationFilters, next: PopulationFilters) => void;
   vehicleSource?: VehicleSource;
@@ -650,7 +656,7 @@ function normalizeVehicleIdentifier(value?: string): VehicleIdentifier {
   return value && Object.prototype.hasOwnProperty.call(IDENTIFIER_LABELS, value) ? value as VehicleIdentifier : "title_";
 }
 
-export function CommissioningWidget({ source, choiceSource = source, sharedStateReference, onFiltersChange, vehicleSource, usageSource, statusHistorySource, projectionSource, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle,
+export function CommissioningWidget({ source, choiceSource: inheritedChoiceSource, choiceVehicleSource, usageChoiceVehicles, choiceScopeError, choiceScopeLoading, onRetryChoiceScope, sharedStateReference, onFiltersChange, vehicleSource, usageSource, statusHistorySource, projectionSource, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle,
   vehicleIdentifierReference, unfinishedOnlyReference, onVehicleIdentifierChange, onUnfinishedOnlyChange, onCommissioningSaved }: WidgetProps) {
   const [drafts, setDrafts] = useState(new Map<string, DateDraft>());
   const [projectionDrafts, setProjectionDrafts] = useState<ProjectionDraft[]>([]);
@@ -670,6 +676,8 @@ export function CommissioningWidget({ source, choiceSource = source, sharedState
   const [saveProgress, setSaveProgress] = useState({ completed: 0, total: 0 });
   const [saveFeedback, setSaveFeedback] = useState<{ message: string; failed: SaveFailure[] }>();
   const sharedMode = sharedStateReference !== undefined;
+  const choiceSource = sharedMode ? inheritedChoiceSource : inheritedChoiceSource ?? source;
+  const choiceVehicles = sharedMode ? choiceVehicleSource : choiceVehicleSource ?? vehicleSource;
   const sharedNotes = useMemo(() => {
     if (sharedStateReference === undefined) return [];
     const state = readSharedFilterState(sharedStateReference);
@@ -842,23 +850,23 @@ export function CommissioningWidget({ source, choiceSource = source, sharedState
   useEffect(() => {
     if (!characteristicsOpen) return;
     const controller = new AbortController();
-    const scope = { source: choiceSource, vehicles: vehicleSource, projectsKey };
+    const scope = { source: choiceSource, vehicles: choiceVehicles, projectsKey };
     setCharacteristicsState({ ...scope, error: "", loading: true });
-    if (!choiceSource || !vehicleSource) {
-      setCharacteristicsState({ ...scope, error: "Waiting for the vehicle population connection.", loading: false });
+    if (!choiceSource || !choiceVehicles) {
+      setCharacteristicsState({ ...scope, error: choiceScopeLoading ? "" : "Waiting for the vehicle population connection.", loading: Boolean(choiceScopeLoading) });
       return () => controller.abort();
     }
-    characteristicLoader.load(choiceSource, vehicleSource, JSON.parse(projectsKey) as string[], controller.signal, value => {
+    characteristicLoader.load(choiceSource, choiceVehicles, JSON.parse(projectsKey) as string[], controller.signal, value => {
       if (!controller.signal.aborted) setCharacteristicsState({ ...scope, value: sharedMode ? { ...value, usageType: [] } : value, error: "", loading: true });
     }).then(async value => {
-      if (sharedStateReference !== undefined && usageSource) value = { ...value, usageType: await loadSharedUsageOptions(usageSource, vehicleSource, sharedStateReference, controller.signal) };
+      if (sharedStateReference !== undefined && usageSource) value = { ...value, usageType: await loadSharedUsageOptions(usageSource, usageChoiceVehicles ?? choiceVehicles, sharedStateReference, controller.signal) };
       if (!controller.signal.aborted) setCharacteristicsState({ ...scope, value, error: "", loading: false });
     }).catch(error => {
       if (!controller.signal.aborted) setCharacteristicsState(previous => ({ ...previous, ...scope,
         error: error instanceof Error ? error.message : "Characteristic choices could not be loaded.", loading: false }));
     });
     return () => controller.abort();
-  }, [choiceSource, vehicleSource, usageSource, sharedStateReference, sharedMode, projectsKey, characteristicsOpen, characteristicsRetry, characteristicLoader]);
+  }, [choiceSource, choiceVehicles, usageChoiceVehicles, choiceScopeLoading, usageSource, sharedStateReference, sharedMode, projectsKey, characteristicsOpen, characteristicsRetry, characteristicLoader]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -939,16 +947,16 @@ export function CommissioningWidget({ source, choiceSource = source, sharedState
   const failure = hostError || (currentPage && !filtersPending ? pageState.error : "");
   const currentOptions = optionsState.source === choiceSource && optionsState.projectsKey === projectsKey;
   const options = currentOptions ? optionsState.value : undefined;
-  const optionsError = currentOptions ? optionsState.error : "";
+  const optionsError = choiceScopeError || (currentOptions ? optionsState.error : "");
   const currentCounts = countsState.source === source && countsState.filters === request.filters && !filtersPending;
   const totals = currentCounts ? countsState.value : undefined;
   const countsError = currentCounts ? countsState.error : "";
   const currentSharedCounts = sharedCountsState.source === source && sharedCountsState.filters === request.filters && !filtersPending;
   const sharedVehicleCount = filters.unfinishedOnly ? (currentSharedCounts ? sharedCountsState.value?.vehicles : undefined) : totals?.vehicles;
   const sharedCountsError = filters.unfinishedOnly ? (currentSharedCounts ? sharedCountsState.error : "") : countsError;
-  const currentCharacteristics = characteristicsState.source === choiceSource && characteristicsState.vehicles === vehicleSource && characteristicsState.projectsKey === projectsKey;
+  const currentCharacteristics = characteristicsState.source === choiceSource && characteristicsState.vehicles === choiceVehicles && characteristicsState.projectsKey === projectsKey;
   const characteristicOptions = currentCharacteristics ? characteristicsState.value : undefined;
-  const characteristicError = currentCharacteristics ? characteristicsState.error : "";
+  const characteristicError = choiceScopeError || (currentCharacteristics ? characteristicsState.error : "");
   const characteristicsLoading = currentCharacteristics ? characteristicsState.loading : true;
   const characteristicCount = CHARACTERISTIC_FIELDS.reduce((sum, field) => sum + (filters.characteristics?.[field]?.length ?? 0), 0);
   const hasFilters = Boolean(filters.search || filters.projects.length || filters.statuses.length || characteristicCount || filters.unfinishedOnly);
@@ -1081,7 +1089,8 @@ export function CommissioningWidget({ source, choiceSource = source, sharedState
   }
 
   function refreshCharacteristics() {
-    if (choiceSource && vehicleSource) characteristicLoader.invalidate(choiceSource, vehicleSource, filters.projects);
+    onRetryChoiceScope?.();
+    if (choiceSource && choiceVehicles) characteristicLoader.invalidate(choiceSource, choiceVehicles, filters.projects);
     setCharacteristicsRetry(value => value + 1);
   }
 
@@ -1173,7 +1182,7 @@ export function CommissioningWidget({ source, choiceSource = source, sharedState
           )))}
         </div>}
 
-        {optionsError && <div className="query-feedback" role="status">Filter choices could not be loaded. <span>{optionsError}</span><button type="button" className="text-button" onClick={() => setOptionsRetry(value => value + 1)}>Retry choices</button></div>}
+        {optionsError && <div className="query-feedback" role="status">Filter choices could not be loaded. <span>{optionsError}</span><button type="button" className="text-button" onClick={() => { onRetryChoiceScope?.(); setOptionsRetry(value => value + 1); }}>Retry choices</button></div>}
         {options?.limited && <div className="query-feedback" role="status">Filter choices reached the display limit. Narrow the bound population to refine the available choices.</div>}
 
         <section className="results-panel" aria-label="Vehicle-project follow-ups">
@@ -1440,6 +1449,36 @@ function ConnectedCommissioning() {
       lastIncoming.current = incoming;
     }
   } catch (error) { stateError = error instanceof Error ? error.message : "Invalid shared filters."; }
+  const additionalKey = stateError ? undefined : additionalSharedChoiceState(JSON.stringify(stateRef.current));
+  const [choiceScope, setChoiceScope] = useState<{ base?: VehicleSource; key?: string; value?: SharedChoiceScope; usageVehicles?: VehicleSource; error: string }>({ error: "" });
+  const [choiceScopeRetry, setChoiceScopeRetry] = useState(0);
+  useEffect(() => {
+    if (!baseVehicles || !additionalKey) return;
+    let live = true;
+    setChoiceScope({ base: baseVehicles, key: additionalKey, error: "" });
+    const timer = window.setTimeout(() => {
+      Promise.resolve().then(async () => {
+        const extra = parseChoiceState(additionalKey);
+        const datedUsageType = extra.rules.usageType;
+        delete extra.rules.usageType;
+        const scope = await resolveSharedChoiceScope(baseVehicles, extra, LINKS);
+        const usageVehicles = scope.vehicles;
+        if (datedUsageType) {
+          const dated = await resolveSharedChoiceScope(scope.vehicles, { version: 1, query: "", rules: { usageType: datedUsageType }, usage: extra.usage }, LINKS);
+          scope.vehicles = dated.vehicles;
+          if (scope.associations && dated.associations) scope.associations = scope.associations.intersect(dated.associations);
+        }
+        return { value: scope, usageVehicles };
+      }).then(({ value, usageVehicles }) => {
+        if (!value.associations) throw new Error("The shared choice association scope is unavailable.");
+        if (live) setChoiceScope({ base: baseVehicles, key: additionalKey, value, usageVehicles, error: "" });
+      }).catch(error => {
+        if (live) setChoiceScope({ base: baseVehicles, key: additionalKey, error: error instanceof Error ? error.message : "Shared filter choices could not be loaded." });
+      });
+    }, 250);
+    return () => { live = false; clearTimeout(timer); };
+  }, [baseVehicles, additionalKey, choiceScopeRetry]);
+  const currentChoiceScope = choiceScope.base === baseVehicles && choiceScope.key === additionalKey ? choiceScope : undefined;
   function updateFilters(previous: PopulationFilters, next: PopulationFilters) {
     const updated = patchSharedFilterState(stateRef.current, previous, next);
     if (JSON.stringify(updated) === JSON.stringify(stateRef.current)) return;
@@ -1452,7 +1491,12 @@ function ConnectedCommissioning() {
   return (
     <CommissioningWidget
       source={ready && !stateError ? values.matchingAssociations?.objectSet : undefined}
-      choiceSource={choiceSource}
+      choiceSource={additionalKey ? currentChoiceScope?.value?.associations : choiceSource}
+      choiceVehicleSource={additionalKey ? currentChoiceScope?.value?.vehicles : baseVehicles}
+      usageChoiceVehicles={additionalKey ? currentChoiceScope?.usageVehicles : baseVehicles}
+      choiceScopeError={additionalKey ? currentChoiceScope?.error : undefined}
+      choiceScopeLoading={Boolean(additionalKey && !currentChoiceScope?.value && !currentChoiceScope?.error)}
+      onRetryChoiceScope={() => setChoiceScopeRetry(value => value + 1)}
       sharedStateReference={stateError ? "" : JSON.stringify(stateRef.current)}
       onFiltersChange={updateFilters}
       vehicleSource={baseVehicles}

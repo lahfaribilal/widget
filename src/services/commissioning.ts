@@ -275,6 +275,24 @@ export function patchSharedFilterState(state: SharedFilterState, previous: Popul
   return { ...state, query: previous.search === next.search ? state.query : next.search, rules };
 }
 
+/** Scope existing choice loaders by unexposed criteria only; covered controls keep
+ * their existing broadening behavior rather than using the final filtered set. */
+export function additionalSharedChoiceState(raw?: string): string | undefined {
+  const state = readSharedFilterState(raw);
+  const covered = new Set<string>(["project", "status", ...CHARACTERISTIC_FIELDS]);
+  const rules: SharedFilterState["rules"] = {};
+  for (const [field, rule] of Object.entries(state.rules)) {
+    if (!covered.has(field)) rules[field] = rule;
+    // Literal prefix has no corresponding Commissioning control. Retain it as
+    // an independent constraint, including ORed exact values on that same rule.
+    else if (field === "contremarque" && rule.prefix) rules[field] = rule;
+  }
+  // Main's usage summary cannot represent a historical assessment date.
+  const usage = state.usage as { mode?: string } | undefined;
+  if (usage?.mode === "date" && state.rules.usageType) rules.usageType = state.rules.usageType;
+  return Object.keys(rules).length ? JSON.stringify({ ...state, query: "", rules }) : undefined;
+}
+
 /** Usage choices come from effective history, matching the central filter's date semantics. */
 export async function loadSharedUsageOptions(source: UsageSource, vehicles: VehicleSource, raw: string, signal: AbortSignal): Promise<FilterOption[]> {
   const state = readSharedFilterState(raw);

@@ -6,7 +6,7 @@ import {
   EMPTY_FILTERS, PAGE_SIZE, PROJECT_FIELDS, assessCommissioning, dayNumber, daysBetween, editDateDraft,
   buildPopulationFilter, loadPopulationPage, loadPopulationOptions, loadPopulationCounts, normalizeProjectPage, populationFilterKey, validateDates,
   SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection, syncSharedFilters,
-  readSharedFilterState, filtersFromSharedState, patchSharedFilterState, EMPTY_STRING_CHOICE, loadSharedUsageOptions, type UsageSource,
+  readSharedFilterState, filtersFromSharedState, patchSharedFilterState, additionalSharedChoiceState, EMPTY_STRING_CHOICE, loadSharedUsageOptions, type UsageSource,
   type SharedFilters,
   loadVehiclesForPage, searchVehicleKeys, VEHICLE_FIELDS, IDENTIFIER_LABELS, vehicleIdentifierText,
   type VehicleRecord, type VehicleSource,
@@ -1449,4 +1449,26 @@ test("shared usage choices scope effective history to every base-vehicle page an
   assert.deepEqual(clauses[0], { $or: [{ vehicleTitle: { $in: ["first", "second"] } }] });
   assert.deepEqual(clauses[1], { usageFrom: { $lte: "2026-12-01T00:00:00.000Z" }, $or: [{ usageTo: { $gt: "2026-12-01T00:00:00.000Z" } }, { usageTo: { $isNull: true } }] });
   assert.deepEqual(clauses[2], { $or: [{ fleetName: { $isNull: true }, customer: { $isNull: true } }, { $or: [{ fleetName: { $eq: "Fleet A" } }, { customer: { $eq: "Fleet A" } }] }] });
+});
+
+
+test("additional choice scope leaves covered filters unchanged and includes only unexposed rules", () => {
+  const state = { version: 1, query: "VIN", rules: { project: { values: ["A"] }, status: { values: ["Blocking Point"] }, energy: { values: ["BEV"] }, usageType: { values: ["PSCV"] } } };
+  assert.equal(additionalSharedChoiceState(JSON.stringify(state)), undefined);
+  const extra = { ...state, rules: { ...state.rules, configuration: { values: ["22.25"] }, usageDetail: { values: ["Fleet A", "__missing__"] }, adasWave: { values: ["Wave 3"] } }, usage: { mode: "date", date: "2026-12-01" }, configuration: { mode: "date", date: "2026-12-15" } };
+  const scope = JSON.parse(additionalSharedChoiceState(JSON.stringify(extra))!);
+  assert.equal(scope.query, "");
+  assert.deepEqual(scope.rules, { configuration: extra.rules.configuration, usageDetail: extra.rules.usageDetail, adasWave: extra.rules.adasWave, usageType: state.rules.usageType });
+  assert.deepEqual(scope.usage, extra.usage); assert.deepEqual(scope.configuration, extra.configuration);
+  // Changing covered selections must not recompute or narrow the extra scope.
+  assert.equal(additionalSharedChoiceState(JSON.stringify(extra)), additionalSharedChoiceState(JSON.stringify({ ...extra, query: "another VIN", rules: { ...extra.rules, project: { values: ["B"] }, energy: { values: ["ICE"] } } })));
+});
+
+test("inherited prefixes and dated usage remain extra constraints without freezing other controls", () => {
+  const state = { version: 1, query: "", rules: { contremarque: { values: ["other"], prefix: "02Q" }, step: { values: ["BM"] } } };
+  const scoped = JSON.parse(additionalSharedChoiceState(JSON.stringify(state))!);
+  assert.deepEqual(scoped.rules, { contremarque: state.rules.contremarque });
+  const dated = { version: 1, query: "", rules: { usageType: { values: ["PSCV"] } }, usage: { mode: "date", date: "2026-12-01" } };
+  assert.deepEqual(JSON.parse(additionalSharedChoiceState(JSON.stringify(dated))!).rules, dated.rules);
+  assert.equal(additionalSharedChoiceState(JSON.stringify({ ...dated, rules: {} })), undefined, "date without a criterion never restricts choices");
 });
