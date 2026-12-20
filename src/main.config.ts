@@ -1,3 +1,4 @@
+import { VehicleManagementByProjectTable1, VmVehicleManagementMain } from "@custom-widget/sdk";
 import { defineConfig } from "@osdk/widget.client";
 
 export default defineConfig({
@@ -6,16 +7,9 @@ export default defineConfig({
   description: "Commissioning dates and delivery assessment by vehicle and project",
   type: "workshop",
   parameters: {
-    selectedProjects: { displayName: "Shared projects", type: "array", subType: "string" },
-    selectedStatuses: { displayName: "Shared statuses", type: "array", subType: "string" },
-    selectedVehicleIds: { displayName: "Shared Vehicle IDs", type: "array", subType: "string" },
-    selectedContremarques: { displayName: "Shared Contremarques", type: "array", subType: "string" },
-    selectedVins: { displayName: "Shared VINs", type: "array", subType: "string" },
-    selectedSteps: { displayName: "Shared Steps", type: "array", subType: "string" },
-    selectedDrivetrains: { displayName: "Shared Drivetrains", type: "array", subType: "string" },
-    selectedEnergies: { displayName: "Shared Energies", type: "array", subType: "string" },
-    selectedSilhs: { displayName: "Shared Silhouettes", type: "array", subType: "string" },
-    selectedUsageTypes: { displayName: "Shared Usage Types", type: "array", subType: "string" },
+    matchingAssociations: { displayName: "Matching vehicle-project associations", type: "objectSet", allowedType: VehicleManagementByProjectTable1 },
+    baseVehicles: { displayName: "Base vehicles (before shared filters)", type: "objectSet", allowedType: VmVehicleManagementMain },
+    filterState: { displayName: "Shared filter state (JSON)", type: "string" },
     vehicleIdentifier: { displayName: "Vehicle identifier preference", type: "string" },
     unfinishedOnly: { displayName: "Only unfinished commissioning preference", type: "boolean" },
     selectedProjectName: { displayName: "Software configuration project name", type: "string" },
@@ -25,16 +19,7 @@ export default defineConfig({
     commissioningSaved: { displayName: "Commissioning saved", parameterUpdateIds: [] },
     vehicleIdentifierChanged: { displayName: "Vehicle identifier changed", parameterUpdateIds: ["vehicleIdentifier"] },
     unfinishedOnlyChanged: { displayName: "Only unfinished commissioning changed", parameterUpdateIds: ["unfinishedOnly"] },
-    projectsChanged: { displayName: "Shared projects changed", parameterUpdateIds: ["selectedProjects"] },
-    statusesChanged: { displayName: "Shared statuses changed", parameterUpdateIds: ["selectedStatuses"] },
-    vehicleIdsChanged: { displayName: "Shared Vehicle IDs changed", parameterUpdateIds: ["selectedVehicleIds"] },
-    contremarquesChanged: { displayName: "Shared Contremarques changed", parameterUpdateIds: ["selectedContremarques"] },
-    vinsChanged: { displayName: "Shared VINs changed", parameterUpdateIds: ["selectedVins"] },
-    stepsChanged: { displayName: "Shared Steps changed", parameterUpdateIds: ["selectedSteps"] },
-    drivetrainsChanged: { displayName: "Shared Drivetrains changed", parameterUpdateIds: ["selectedDrivetrains"] },
-    energiesChanged: { displayName: "Shared Energies changed", parameterUpdateIds: ["selectedEnergies"] },
-    silhsChanged: { displayName: "Shared Silhouettes changed", parameterUpdateIds: ["selectedSilhs"] },
-    usageTypesChanged: { displayName: "Shared Usage Types changed", parameterUpdateIds: ["selectedUsageTypes"] },
+    filterStateChanged: { displayName: "Shared filters changed", parameterUpdateIds: ["filterState"] },
     openVehicleProject: {
       displayName: "Open Vehicle Project",
       parameterUpdateIds: ["selectedProjectName", "selectedVin"],

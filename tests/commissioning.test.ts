@@ -6,6 +6,7 @@ import {
   EMPTY_FILTERS, PAGE_SIZE, PROJECT_FIELDS, assessCommissioning, dayNumber, daysBetween, editDateDraft,
   buildPopulationFilter, loadPopulationPage, loadPopulationOptions, loadPopulationCounts, normalizeProjectPage, populationFilterKey, validateDates,
   SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection, syncSharedFilters,
+  readSharedFilterState, filtersFromSharedState, patchSharedFilterState, EMPTY_STRING_CHOICE, loadSharedUsageOptions, type UsageSource,
   type SharedFilters,
   loadVehiclesForPage, searchVehicleKeys, VEHICLE_FIELDS, IDENTIFIER_LABELS, vehicleIdentifierText,
   type VehicleRecord, type VehicleSource,
@@ -457,33 +458,6 @@ test("shared host echoes preserve concurrent local edits and unbound selections"
   assert.equal(sameSelection(["A", "B"], ["B", "A", "A"]), true);
 });
 
-test("widget selection handlers emit only changed fields, and clearing sends empty arrays", () => {
-  const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-  const handler = source.slice(source.indexOf("  function setFilters("), source.indexOf("  const [request, setRequest]"));
-  const initial = syncSharedFilters(EMPTY_FILTERS, {}, { step: ["X0"], energy: ["BEV"] });
-  const current = { current: initial };
-  const events: Array<{ field: string; values: string[] }> = [];
-  const unfinishedEvents: boolean[] = [];
-  const update = new Function("filtersRef", "commitFilters", "onSharedFilterChange", "SHARED_FILTER_FIELDS", "sharedFilterValues", "sameSelection", "onUnfinishedOnlyChange", "expandStatusValues", "options",
-    stripTypeScriptTypes(handler) + "\nreturn setFilters;")(current, () => {}, (field: string, values: string[]) => events.push({ field, values }),
-      SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection, (value: boolean) => unfinishedEvents.push(value), expandStatusValues,
-      { statusVariants: ["Blocking point", "Blocking Point"] });
-  update((previous: typeof initial) => ({ ...previous, characteristics: { ...previous.characteristics, step: ["X2"] } }));
-  assert.deepEqual(events, [{ field: "step", values: ["X2"] }]);
-  assert.deepEqual(current.current.characteristics?.energy, ["BEV"]);
-  update((previous: typeof initial) => ({ ...previous, search: "local", unfinishedOnly: true }));
-  assert.equal(events.length, 1);
-  assert.deepEqual(unfinishedEvents, [true]);
-  update(EMPTY_FILTERS);
-  assert.deepEqual(events.slice(1), [{ field: "energy", values: [] }, { field: "step", values: [] }]);
-  assert.deepEqual(unfinishedEvents, [true, false]);
-  update({ ...EMPTY_FILTERS, statuses: ["Blocking Point"] });
-  assert.deepEqual(events.at(-1), { field: "statuses", values: ["Blocking Point", "Blocking point"] });
-  const echo = { statuses: ["Blocking Point", "Blocking point"] };
-  current.current = syncSharedFilters(current.current, {}, echo);
-  assert.deepEqual(current.current.statuses, ["Blocking Point"]);
-});
-
 test("missing selections survive named-value host updates for every shared field", () => {
   for (const field of SHARED_FILTER_FIELDS) {
     const local = syncSharedFilters(EMPTY_FILTERS, {}, { [field]: ["", "A"] });
@@ -497,32 +471,6 @@ test("missing selections survive named-value host updates for every shared field
     const reset = syncSharedFilters(EMPTY_FILTERS, {}, { [field]: ["C"] });
     assert.deepEqual(sharedFilterValues(reset, field), ["C"]);
   }
-});
-
-test("Not specified stays local while mixed selections, removals and reset emit named values", () => {
-  const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-  const handler = source.slice(source.indexOf("  function setFilters("), source.indexOf("  const [request, setRequest]"));
-  const current = { current: EMPTY_FILTERS };
-  const events: Array<{ field: string; values: string[] }> = [];
-  const update = new Function("filtersRef", "commitFilters", "onSharedFilterChange", "SHARED_FILTER_FIELDS", "sharedFilterValues", "sameSelection", "onUnfinishedOnlyChange", "expandStatusValues", "options",
-    stripTypeScriptTypes(handler) + "\nreturn setFilters;")(current, () => {}, (field: string, values: string[]) => events.push({ field, values }),
-      SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection, undefined, expandStatusValues, undefined);
-  const select = (values: string[]) => update((previous: typeof EMPTY_FILTERS) => ({ ...previous, characteristics: { ...previous.characteristics, drivetrain: values } }));
-  select([""]);
-  assert.equal(events.length, 0);
-  select(["", "Automatic"]);
-  assert.deepEqual(events, [{ field: "drivetrain", values: ["Automatic"] }]);
-  current.current = syncSharedFilters(current.current, {}, { drivetrain: ["Automatic"] });
-  assert.deepEqual(current.current.characteristics?.drivetrain, ["", "Automatic"]);
-  select(["Automatic"]);
-  assert.equal(events.length, 1);
-  select(["", "Automatic"]);
-  select([""]);
-  assert.deepEqual(events.at(-1), { field: "drivetrain", values: [] });
-  assert.deepEqual(current.current.characteristics?.drivetrain, [""]);
-  update(EMPTY_FILTERS);
-  assert.deepEqual(current.current.characteristics, {});
-  assert.equal(events.length, 2);
 });
 
 test("local missing drivetrain remains ORed with named values in rows and counts after host echoes", async () => {
@@ -574,7 +522,7 @@ test("view preference events update their declared String and Boolean parameters
   const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8");
   const configSource = readFileSync(new URL("../src/main.config.ts", import.meta.url), "utf8")
     .replace(/^import .*;\r?$/gm, "").replace("export default defineConfig(", "return defineConfig(");
-  const config = new Function("defineConfig", configSource)((value: unknown) => value);
+  const config = new Function("defineConfig", "VehicleManagementByProjectTable1", "VmVehicleManagementMain", configSource)((value: unknown) => value, {}, {});
   for (const [prop, parameter, value, type] of [
     ["onVehicleIdentifierChange", "vehicleIdentifier", "vin", "string"],
     ["onUnfinishedOnlyChange", "unfinishedOnly", false, "boolean"],
@@ -586,45 +534,6 @@ test("view preference events update their declared String and Boolean parameters
     assert.equal(config.parameters[parameter].type, type);
     assert.deepEqual(calls[0].payload.parameterUpdates, { [parameter]: value });
   }
-});
-
-test("each widget event updates the matching declared array parameter", () => {
-  const source = readFileSync(new URL("../src/main.tsx", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-  const handler = source.slice(source.indexOf("  function updateSharedFilter("), source.indexOf("\n\n  return (\n    <CommissioningWidget"));
-  const events: Array<{ name: string; update: { parameterUpdates: Record<string, string | string[]> } }> = [];
-  const emit = new Function("emitEvent", stripTypeScriptTypes(handler) + "\nreturn updateSharedFilter;")(
-    (name: string, update: { parameterUpdates: Record<string, string | string[]> }) => events.push({ name, update }));
-  const configSource = readFileSync(new URL("../src/main.config.ts", import.meta.url), "utf8")
-    .replace(/^import .*;\r?$/gm, "").replace("export default defineConfig(", "return defineConfig(");
-  const config = new Function("defineConfig", configSource)((value: unknown) => value);
-  for (const field of SHARED_FILTER_FIELDS) {
-    emit(field, [field]);
-    const event = events.at(-1)!;
-    const parameterIds = config.events[event.name].parameterUpdateIds;
-    assert.equal(parameterIds.length, 1);
-    assert.deepEqual(Object.keys(event.update.parameterUpdates), parameterIds);
-    assert.equal(config.parameters[parameterIds[0]].type, "array");
-    assert.equal(config.parameters[parameterIds[0]].subType, "string");
-    assert.deepEqual(event.update.parameterUpdates[parameterIds[0]], [field]);
-  }
-  assert.equal(new Set(events.map(event => event.name)).size, SHARED_FILTER_FIELDS.length);
-  assert.deepEqual(
-    Object.keys(config.parameters).sort(),
-    ["selectedProjects", "selectedStatuses", "selectedVehicleIds", "selectedContremarques", "selectedVins",
-      "selectedSteps", "selectedDrivetrains", "selectedEnergies", "selectedSilhs", "selectedUsageTypes",
-      "vehicleIdentifier", "unfinishedOnly", "selectedProjectName", "selectedVin"].sort(),
-  );
-  assert.deepEqual(Object.keys(config.events).sort(), [
-    ...events.map(event => event.name), "commissioningSaved", "vehicleIdentifierChanged", "unfinishedOnlyChanged", "openVehicleProject",
-  ].sort());
-  const openVehicle = source.match(/onOpenVehicle=\{(row => emitEvent\("openVehicleProject", \{[\s\S]*?\}\))\}/)![1];
-  const navigate = new Function("emitEvent", `return ${openVehicle};`)(
-    (name: string, update: { parameterUpdates: Record<string, string | string[]> }) => events.push({ name, update }));
-  navigate({ project: "ADAS", vin: "VIN-1" });
-  assert.deepEqual(config.events.openVehicleProject.parameterUpdateIds, ["selectedProjectName", "selectedVin"]);
-  assert.deepEqual(events.at(-1), {
-    name: "openVehicleProject", update: { parameterUpdates: { selectedProjectName: "ADAS", selectedVin: "VIN-1" } },
-  });
 });
 
 test("shared selections preserve server pagination and local reset clears every shared field", async () => {
@@ -941,15 +850,15 @@ test("filter choices cover the full scope and totals use the active server filte
   assert.ok(calls.every(call => call.kind === "aggregate"));
 });
 
-test("facet counts merge missing and empty values under Not specified", async () => {
+test("facet choices distinguish missing fields from an actual empty string", async () => {
   const source = mockSource([
     { $primaryKey: "missing" },
     { $primaryKey: "empty", projectConecned: "", status: "" },
     { $primaryKey: "named", projectConecned: "A", status: "Customer Usage" },
   ], []);
   const options = await loadPopulationOptions(source, signal());
-  assert.deepEqual(options.projects, [{ value: "", count: 2 }, { value: "A", count: 1 }]);
-  assert.deepEqual(options.statuses.find(option => option.value === ""), { value: "", count: 2 });
+  assert.deepEqual(options.projects, [{ value: "", count: 1 }, { value: EMPTY_STRING_CHOICE, count: 1 }, { value: "A", count: 1 }]);
+  assert.deepEqual(options.statuses.find(option => option.value === ""), { value: "", count: 1 });
 });
 
 test("status choice counts use selected projects and association units while project choices remain global", async () => {
@@ -1339,7 +1248,7 @@ test("characteristic matching spans every vehicle page and excludes all rows whe
   await assert.rejects(loadPopulationPage(projects, filters, undefined, signal()), /connected vehicle source/);
 });
 
-test("characteristic choices cover all selected-project pages, count distinct vehicles, and merge missing values", async () => {
+test("characteristic choices cover all selected-project pages, count distinct vehicles, and distinguish missing and empty values", async () => {
   const projects = mockSource([
     ...Array.from({ length: 61 }, (_, index) => ({ $primaryKey: `p-${index}`, pkLink: `v-${index}`, projectConecned: "A" })),
     { $primaryKey: "duplicate", pkLink: "v-0", projectConecned: "A" },
@@ -1353,7 +1262,7 @@ test("characteristic choices cover all selected-project pages, count distinct ve
   ], calls);
   const options = await loadCharacteristicOptions(projects, vehicles, ["A"], signal());
   assert.deepEqual(options.energy, [{ value: "BEV", count: 31 }, { value: "MHEV", count: 30 }]);
-  assert.deepEqual(options.aee, [{ value: "", count: 61 }]);
+  assert.deepEqual(options.aee, [{ value: "", count: 31 }, { value: EMPTY_STRING_CHOICE, count: 30 }]);
   assert.equal(Object.keys(options).length, CHARACTERISTIC_FIELDS.length);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].options.$pageSize, CHOICE_PAGE_SIZE);
@@ -1482,4 +1391,62 @@ test("partial, failed and cancelled choice loads are never cached or published a
   lateController.abort(); gate.resolve();
   await assert.rejects(lateLoad, { name: "AbortError" });
   assert.equal(progressCount, 1);
+});
+
+
+test("shared JSON hydrates missing/empty values and changes preserve other rules and independent dates", () => {
+  const state = readSharedFilterState(JSON.stringify({ version: 1, query: "ABC", rules: {
+    project: { values: ["A"] }, status: { values: ["Blocking point"] },
+    drivetrain: { values: ["__missing__", "", "Automatic"] },
+    configuration: { values: ["22.25"] }, usageDetail: { values: ["Fleet"] },
+    contremarque: { values: [], prefix: "02Q" }, adasWave: { values: ["Wave 3"] },
+  }, usage: { mode: "date", date: "2026-12-01" }, configuration: { mode: "date", date: "2026-12-15" } }));
+  const controls = filtersFromSharedState(state, true);
+  assert.deepEqual(controls.statuses, ["Blocking Point"]);
+  assert.deepEqual(controls.characteristics?.drivetrain, ["", EMPTY_STRING_CHOICE, "Automatic"]);
+  const next = patchSharedFilterState(state, controls, { ...controls, projects: ["B"], characteristics: { ...controls.characteristics, drivetrain: ["", "Manual"] } });
+  assert.deepEqual(next.rules.drivetrain.values, ["__missing__", "Manual"]);
+  assert.deepEqual(next.rules.project.values, ["B"]);
+  for (const field of ["configuration", "usageDetail", "contremarque", "adasWave"]) assert.deepEqual(next.rules[field], state.rules[field]);
+  assert.deepEqual(next.usage, state.usage); assert.deepEqual(next.configuration, state.configuration);
+  assert.equal(next.query, "ABC");
+  assert.equal(filtersFromSharedState(next).unfinishedOnly, false);
+});
+
+test("clearing Commissioning controls broadens shared rules without erasing unsupported criteria", () => {
+  const state = readSharedFilterState('{"version":1,"query":"VIN","rules":{"project":{"values":["A"]},"energy":{"values":["__missing__"]},"configuration":{"values":["22.25"]}}}');
+  const next = patchSharedFilterState(state, filtersFromSharedState(state), EMPTY_FILTERS);
+  assert.equal(next.query, ""); assert.deepEqual(next.rules, { configuration: { values: ["22.25"] } });
+  const empty = { ...EMPTY_FILTERS, characteristics: { energy: [EMPTY_STRING_CHOICE] } };
+  assert.deepEqual(patchSharedFilterState(next, EMPTY_FILTERS, empty).rules.energy.values, [""]);
+  assert.throws(() => readSharedFilterState('{"version":2}'));
+  assert.throws(() => readSharedFilterState('{"version":1,"query":"","rules":{"energy":{"values":[null]}}}'));
+});
+
+test("rapid edits patch the newest JSON rather than dropping preceding control changes", () => {
+  const state = readSharedFilterState();
+  const initial = filtersFromSharedState(state);
+  const project = { ...initial, projects: ["A"] };
+  const first = patchSharedFilterState(state, initial, project);
+  const second = patchSharedFilterState(first, project, { ...project, statuses: ["Blocking Point"] });
+  assert.deepEqual(second.rules, { project: { values: ["A"] }, status: { values: ["Blocking Point"] } });
+  const hydrated = filtersFromSharedState(second, true);
+  assert.deepEqual(patchSharedFilterState(second, hydrated, hydrated), second);
+});
+
+
+test("shared usage choices scope effective history to every base-vehicle page and distinguish null from empty", async () => {
+  const clauses: unknown[] = [];
+  const usage = { where(condition: unknown) { clauses.push(condition); return this; }, async aggregate() { return [
+    { $group: { usageType: null }, $count: 1 }, { $group: { usageType: "" }, $count: 1 }, { $group: { usageType: "PSCV" }, $count: 1 },
+  ]; } } as unknown as UsageSource;
+  const vehicles = { async fetchPage(options: { $nextPageToken?: string }) { return options.$nextPageToken
+    ? { data: [{ $primaryKey: "second" }] } : { data: [{ $primaryKey: "first" }], nextPageToken: "next" }; } } as unknown as VehicleSource;
+  const raw = JSON.stringify({ version: 1, query: "", rules: { usageDetail: { values: ["__missing__", "Fleet A"] } }, usage: { mode: "date", date: "2026-12-01" } });
+  assert.deepEqual(await loadSharedUsageOptions(usage, vehicles, raw, signal()), [
+    { value: "", count: 1 }, { value: EMPTY_STRING_CHOICE, count: 1 }, { value: "PSCV", count: 1 },
+  ]);
+  assert.deepEqual(clauses[0], { $or: [{ vehicleTitle: { $in: ["first", "second"] } }] });
+  assert.deepEqual(clauses[1], { usageFrom: { $lte: "2026-12-01T00:00:00.000Z" }, $or: [{ usageTo: { $gt: "2026-12-01T00:00:00.000Z" } }, { usageTo: { $isNull: true } }] });
+  assert.deepEqual(clauses[2], { $or: [{ fleetName: { $isNull: true }, customer: { $isNull: true } }, { $or: [{ fleetName: { $eq: "Fleet A" } }, { customer: { $eq: "Fleet A" } }] }] });
 });

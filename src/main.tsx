@@ -1,7 +1,7 @@
 import { createRoot } from "react-dom/client";
 import {
-  deleteProjectedStatus, editnProjectedStatus, modifyVmVehicleManagementByProject, updateVehicleCommissioning, VehicleManagementByProjectTable1,
-  VmVehicleManagementMain, VmVehiclesProjectHistorization, VmVehicleProjectionByProject,
+  deleteProjectedStatus, editnProjectedStatus, modifyVmVehicleManagementByProject, updateVehicleCommissioning,
+  VmVehiclesProjectHistorization, VmVehicleProjectionByProject, VmswAndHwConfiguration,
 } from "@custom-widget/sdk";
 import { FoundryWidget, useFoundryWidgetContext } from "@osdk/widget.client-react";
 import MainConfig from "./main.config.js";
@@ -18,6 +18,7 @@ import {
   buildSaveOperations, changedProjectFields, editCommentDraft, editStatusDraft, isFunctionalPartial,
   STATUS_ORDER, normalizeStatus, compareStatuses, expandStatusValues, loadVehicleComment, OPERATIONAL_VALUES, projectValues, saveCommissioningChanges,
   SHARED_FILTER_FIELDS, sharedFilterValues, sameSelection, syncSharedFilters,
+  readSharedFilterState, filtersFromSharedState, patchSharedFilterState, filterValueLabel, loadSharedUsageOptions, type UsageSource,
   type SharedFilters, type SharedFilterField,
   validateProjectDraft, type CommentDraft, type SaveFailure,
   type CommissioningDates, type CommissioningRow, type DateDraft,
@@ -28,7 +29,11 @@ import "./widget.css";
 
 interface WidgetProps {
   source?: PopulationSource;
+  choiceSource?: PopulationSource;
+  sharedStateReference?: string;
+  onFiltersChange?: (previous: PopulationFilters, next: PopulationFilters) => void;
   vehicleSource?: VehicleSource;
+  usageSource?: UsageSource;
   statusHistorySource?: StatusHistorySource;
   projectionSource?: ProjectionSource;
   hostError?: string;
@@ -62,7 +67,7 @@ function FilterMenu({ label, allLabel = `All ${label.toLowerCase()}`, options, s
     for (const value of selected) if (!available.has(value)) available.set(value, countUnit ? 0 : undefined);
     return [...available].sort(([a], [b]) => sortValues ? sortValues(a, b) : a.localeCompare(b));
   }, [options, selected, countUnit, sortValues]);
-  const matches = values.filter(([value]) => (value || "Not specified").toLowerCase().includes(query.trim().toLowerCase()));
+  const matches = values.filter(([value]) => filterValueLabel(value).toLowerCase().includes(query.trim().toLowerCase()));
   // Identity fields can have thousands of values. Keep selections visible and search the rest.
   const shown = sortValues ? matches : [...matches.filter(([value]) => selected.includes(value)),
     ...matches.filter(([value]) => !selected.includes(value)).slice(0, 100)];
@@ -86,13 +91,12 @@ function FilterMenu({ label, allLabel = `All ${label.toLowerCase()}`, options, s
                 onChange(event.target.checked ? [...selected, value] : selected.filter(item => item !== value));
               }} />
               {appearance && <i className={`status-swatch ${appearance(value)}`} aria-hidden="true" />}
-              <span className="option-label">{value || "Not specified"}</span>
+              <span className="option-label">{filterValueLabel(value)}</span>
               {countUnit && count !== undefined && <span className="filter-option-count" aria-label={`${count} ${countUnit}`} title={`${count} ${countUnit}`}>{count.toLocaleString()}</span>}
             </label>
           ))}
           {shown.length < matches.length && <p>Search to find more options. Showing {shown.length} of {matches.length}.</p>}
           {countUnit && <p>Counts show {countUnit} in the selected projects.</p>}
-          {selected.includes("") && <p>“Not specified” applies only to Commissioning.</p>}
         </div>}
       </details>
     </div>
@@ -646,7 +650,7 @@ function normalizeVehicleIdentifier(value?: string): VehicleIdentifier {
   return value && Object.prototype.hasOwnProperty.call(IDENTIFIER_LABELS, value) ? value as VehicleIdentifier : "title_";
 }
 
-export function CommissioningWidget({ source, vehicleSource, statusHistorySource, projectionSource, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle,
+export function CommissioningWidget({ source, choiceSource = source, sharedStateReference, onFiltersChange, vehicleSource, usageSource, statusHistorySource, projectionSource, hostError, sharedFilters, onSharedFilterChange, onOpenVehicle,
   vehicleIdentifierReference, unfinishedOnlyReference, onVehicleIdentifierChange, onUnfinishedOnlyChange, onCommissioningSaved }: WidgetProps) {
   const [drafts, setDrafts] = useState(new Map<string, DateDraft>());
   const [projectionDrafts, setProjectionDrafts] = useState<ProjectionDraft[]>([]);
@@ -665,7 +669,28 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
   const savingLock = useRef(false);
   const [saveProgress, setSaveProgress] = useState({ completed: 0, total: 0 });
   const [saveFeedback, setSaveFeedback] = useState<{ message: string; failed: SaveFailure[] }>();
-  const [filters, commitFilters] = useState(() => syncSharedFilters({ ...EMPTY_FILTERS, unfinishedOnly: unfinishedOnlyReference ?? false }, {}, sharedFilters ?? {}));
+  const sharedMode = sharedStateReference !== undefined;
+  const sharedNotes = useMemo(() => {
+    if (sharedStateReference === undefined) return [];
+    const state = readSharedFilterState(sharedStateReference);
+    const represented = new Set<string>(["project", "status", ...CHARACTERISTIC_FIELDS]);
+    const labels: Record<string, string> = { configuration: "Detected configuration", usageDetail: "Fleet / Customer", adasWave: "ADAS Wave" };
+    const notes = Object.keys(state.rules).filter(field => !represented.has(field)).map(field => labels[field] ?? field);
+    if (state.rules.contremarque?.prefix) notes.push(`Contremarque starts with ${state.rules.contremarque.prefix}`);
+    if (state.rules.usageType || state.rules.usageDetail) {
+      const usage = state.usage as { mode?: string; date?: string } | undefined;
+      notes.push(usage?.mode === "date" ? `Usage at ${usage.date} · 00:00 UTC` : "Current usage");
+    }
+    return notes;
+  }, [sharedStateReference]);
+  const [filters, commitFilters] = useState(() => sharedMode
+    ? filtersFromSharedState(readSharedFilterState(sharedStateReference), unfinishedOnlyReference ?? false)
+    : syncSharedFilters({ ...EMPTY_FILTERS, unfinishedOnly: unfinishedOnlyReference ?? false }, {}, sharedFilters ?? {}));
+  useEffect(() => {
+    if (sharedStateReference === undefined) return;
+    const state = readSharedFilterState(sharedStateReference);
+    commitFilters(current => filtersFromSharedState(state, current.unfinishedOnly));
+  }, [sharedStateReference]);
   const filtersRef = useRef(filters);
   filtersRef.current = filters;
   const incomingKey = JSON.stringify(sharedFilters ?? {});
@@ -683,8 +708,9 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
     const next = typeof update === "function" ? update(previous) : update;
     filtersRef.current = next;
     commitFilters(next);
+    onFiltersChange?.(previous, next);
     // Emit only changed selections; unrelated shared variables are left alone.
-    for (const field of SHARED_FILTER_FIELDS) {
+    for (const field of sharedMode ? [] : SHARED_FILTER_FIELDS) {
       // Only named values can round-trip through Workshop; keep Not specified local.
       const values = sharedFilterValues(next, field).filter(value => value !== "");
       const previousValues = sharedFilterValues(previous, field).filter(value => value !== "");
@@ -693,7 +719,10 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
     }
     if (previous.unfinishedOnly !== next.unfinishedOnly) onUnfinishedOnlyChange?.(next.unfinishedOnly);
   }
-  const [request, setRequest] = useState<PageRequest>(() => ({ source, filters, cursors: [undefined], index: 0 }));
+  // Shared criteria are already applied by the central resolver. Only this view's
+  // unfinished toggle refines the bound associations; never filter them twice.
+  const queryFilters = useMemo(() => sharedMode ? { ...EMPTY_FILTERS, unfinishedOnly: filters.unfinishedOnly } : filters, [sharedMode, filters]);
+  const [request, setRequest] = useState<PageRequest>(() => ({ source, filters: queryFilters, cursors: [undefined], index: 0 }));
   const [pageState, setPageState] = useState<PageState>({ phase: "waiting", rows: [], error: "" });
   const [optionsState, setOptionsState] = useState<{
     source?: PopulationSource; projectsKey?: string; value?: PopulationOptions; error: string;
@@ -772,12 +801,12 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
   useEffect(() => {
     const timeout = window.setTimeout(() => {
       setRequest(previous => {
-        if (previous.source === source && populationFilterKey(previous.filters) === populationFilterKey(filters)) return previous;
-        return { source, filters, cursors: [undefined], index: 0 };
+        if (previous.source === source && populationFilterKey(previous.filters) === populationFilterKey(queryFilters)) return previous;
+        return { source, filters: queryFilters, cursors: [undefined], index: 0 };
       });
     }, 250);
     return () => window.clearTimeout(timeout);
-  }, [source, filters]);
+  }, [source, queryFilters]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -800,35 +829,36 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
 
   useEffect(() => {
     const controller = new AbortController();
-    setOptionsState({ source, projectsKey, error: "" });
-    if (!source) return () => controller.abort();
-    loadPopulationOptions(source, controller.signal, JSON.parse(projectsKey) as string[]).then(value => {
-      if (!controller.signal.aborted) setOptionsState({ source, projectsKey, value, error: "" });
+    setOptionsState({ source: choiceSource, projectsKey, error: "" });
+    if (!choiceSource) return () => controller.abort();
+    loadPopulationOptions(choiceSource, controller.signal, JSON.parse(projectsKey) as string[]).then(value => {
+      if (!controller.signal.aborted) setOptionsState({ source: choiceSource, projectsKey, value, error: "" });
     }).catch(error => {
-      if (!controller.signal.aborted) setOptionsState({ source, projectsKey, error: error instanceof Error ? error.message : "Filter choices could not be loaded." });
+      if (!controller.signal.aborted) setOptionsState({ source: choiceSource, projectsKey, error: error instanceof Error ? error.message : "Filter choices could not be loaded." });
     });
     return () => controller.abort();
-  }, [source, optionsRetry, projectsKey]);
+  }, [choiceSource, optionsRetry, projectsKey]);
 
   useEffect(() => {
     if (!characteristicsOpen) return;
     const controller = new AbortController();
-    const scope = { source, vehicles: vehicleSource, projectsKey };
+    const scope = { source: choiceSource, vehicles: vehicleSource, projectsKey };
     setCharacteristicsState({ ...scope, error: "", loading: true });
-    if (!source || !vehicleSource) {
+    if (!choiceSource || !vehicleSource) {
       setCharacteristicsState({ ...scope, error: "Waiting for the vehicle population connection.", loading: false });
       return () => controller.abort();
     }
-    characteristicLoader.load(source, vehicleSource, JSON.parse(projectsKey) as string[], controller.signal, value => {
-      if (!controller.signal.aborted) setCharacteristicsState({ ...scope, value, error: "", loading: true });
-    }).then(value => {
+    characteristicLoader.load(choiceSource, vehicleSource, JSON.parse(projectsKey) as string[], controller.signal, value => {
+      if (!controller.signal.aborted) setCharacteristicsState({ ...scope, value: sharedMode ? { ...value, usageType: [] } : value, error: "", loading: true });
+    }).then(async value => {
+      if (sharedStateReference !== undefined && usageSource) value = { ...value, usageType: await loadSharedUsageOptions(usageSource, vehicleSource, sharedStateReference, controller.signal) };
       if (!controller.signal.aborted) setCharacteristicsState({ ...scope, value, error: "", loading: false });
     }).catch(error => {
       if (!controller.signal.aborted) setCharacteristicsState(previous => ({ ...previous, ...scope,
         error: error instanceof Error ? error.message : "Characteristic choices could not be loaded.", loading: false }));
     });
     return () => controller.abort();
-  }, [source, vehicleSource, projectsKey, characteristicsOpen, characteristicsRetry, characteristicLoader]);
+  }, [choiceSource, vehicleSource, usageSource, sharedStateReference, sharedMode, projectsKey, characteristicsOpen, characteristicsRetry, characteristicLoader]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -880,7 +910,7 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
   }, []);
 
   const currentPage = pageState.request === request;
-  const filtersPending = request.source !== source || populationFilterKey(request.filters) !== populationFilterKey(filters);
+  const filtersPending = request.source !== source || populationFilterKey(request.filters) !== populationFilterKey(queryFilters);
   const draftRows = useMemo(() => {
     const rows = new Map([...drafts].map(([key, draft]) => [key, draft.base]));
     for (const draft of commentDrafts.values()) if (!rows.has(draft.row.key)) rows.set(draft.row.key, draft.row);
@@ -907,7 +937,7 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
   const invalidDrafts = [...drafts.values()].filter(draft => Object.keys(validateProjectDraft(draft, today)).length).length;
   const loading = filtersPending || !currentPage || pageState.phase === "loading" || pageState.phase === "waiting";
   const failure = hostError || (currentPage && !filtersPending ? pageState.error : "");
-  const currentOptions = optionsState.source === source && optionsState.projectsKey === projectsKey;
+  const currentOptions = optionsState.source === choiceSource && optionsState.projectsKey === projectsKey;
   const options = currentOptions ? optionsState.value : undefined;
   const optionsError = currentOptions ? optionsState.error : "";
   const currentCounts = countsState.source === source && countsState.filters === request.filters && !filtersPending;
@@ -916,7 +946,7 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
   const currentSharedCounts = sharedCountsState.source === source && sharedCountsState.filters === request.filters && !filtersPending;
   const sharedVehicleCount = filters.unfinishedOnly ? (currentSharedCounts ? sharedCountsState.value?.vehicles : undefined) : totals?.vehicles;
   const sharedCountsError = filters.unfinishedOnly ? (currentSharedCounts ? sharedCountsState.error : "") : countsError;
-  const currentCharacteristics = characteristicsState.source === source && characteristicsState.vehicles === vehicleSource && characteristicsState.projectsKey === projectsKey;
+  const currentCharacteristics = characteristicsState.source === choiceSource && characteristicsState.vehicles === vehicleSource && characteristicsState.projectsKey === projectsKey;
   const characteristicOptions = currentCharacteristics ? characteristicsState.value : undefined;
   const characteristicError = currentCharacteristics ? characteristicsState.error : "";
   const characteristicsLoading = currentCharacteristics ? characteristicsState.loading : true;
@@ -1051,7 +1081,7 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
   }
 
   function refreshCharacteristics() {
-    if (source && vehicleSource) characteristicLoader.invalidate(source, vehicleSource, filters.projects);
+    if (choiceSource && vehicleSource) characteristicLoader.invalidate(choiceSource, vehicleSource, filters.projects);
     setCharacteristicsRetry(value => value + 1);
   }
 
@@ -1086,8 +1116,9 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
               <span>{characteristicCount ? `${characteristicCount} selected values` : "IDs and characteristics"}</span><span className="chevron" aria-hidden="true" />
             </button>
           </div>
-          <button type="button" className="text-button reset-filters" disabled={!hasFilters} onClick={() => { setFilters({ ...EMPTY_FILTERS }); setReviewingDrafts(false); }}>Reset filters</button>
+          <button type="button" className="text-button reset-filters" disabled={!hasFilters} onClick={() => { setFilters({ ...EMPTY_FILTERS }); setReviewingDrafts(false); }}>{sharedMode ? "Reset these filters" : "Reset filters"}</button>
         </section>
+        {sharedNotes.length > 0 && <p className="characteristics-note">Shared scope: {sharedNotes.join(" · ")}. Additional criteria and assessment dates are managed in the central Vehicle filters.</p>}
 
         {characteristicsOpen && <section id={characteristicPanelId} className="characteristics-panel" aria-label="Vehicle filters">
           <div className="characteristics-heading">
@@ -1128,17 +1159,17 @@ export function CommissioningWidget({ source, vehicleSource, statusHistorySource
               setFilters(previous => ({ ...previous, [field]: previous[field].filter(item => item !== value) }));
               setReviewingDrafts(false);
             }}
-              aria-label={`Remove ${field} filter ${value || "Not specified"}`}>
+              aria-label={`Remove ${field} filter ${filterValueLabel(value)}`}>
               {field === "statuses" && <i className={`status-swatch ${statusAppearance(value)}`} aria-hidden="true" />}
-              <span className="chip-label">{value || "Not specified"}</span><span className="chip-close" aria-hidden="true">×</span>
+              <span className="chip-label">{filterValueLabel(value)}</span><span className="chip-close" aria-hidden="true">×</span>
             </button>
           )))}
           {CHARACTERISTIC_FIELDS.flatMap(field => (filters.characteristics?.[field] ?? []).map(value => (
-            <button type="button" key={`characteristic-${field}-${value}`} aria-label={`Remove ${CHARACTERISTIC_LABELS[field]} filter ${value || "Not specified"}`}
+            <button type="button" key={`characteristic-${field}-${value}`} aria-label={`Remove ${CHARACTERISTIC_LABELS[field]} filter ${filterValueLabel(value)}`}
               onClick={() => {
                 setFilters(previous => ({ ...previous, characteristics: { ...previous.characteristics, [field]: previous.characteristics?.[field]?.filter(item => item !== value) ?? [] } }));
                 setReviewingDrafts(false);
-              }}><span className="chip-label">{CHARACTERISTIC_LABELS[field]} · {value || "Not specified"}</span><span className="chip-close" aria-hidden="true">×</span></button>
+              }}><span className="chip-label">{CHARACTERISTIC_LABELS[field]} · {filterValueLabel(value)}</span><span className="chip-close" aria-hidden="true">×</span></button>
           )))}
         </div>}
 
@@ -1387,42 +1418,48 @@ const useWidgetContext = useFoundryWidgetContext.withTypes<typeof MainConfig>();
 function ConnectedCommissioning() {
   const { parameters, emitEvent } = useWidgetContext();
   const ready = parameters.state === "loaded" || parameters.state === "reloading";
-  const vehicleSource = useMemo(() => client(VmVehicleManagementMain), []);
-  const associationSource = useMemo(() => client(VehicleManagementByProjectTable1), []);
+  const baseVehicles = ready ? parameters.values.baseVehicles?.objectSet : undefined;
+  const choiceSource = useMemo(() => baseVehicles?.pivotTo("vehicleManagementByProjectTable1s"), [baseVehicles]);
   const statusHistorySource = useMemo(() => client(VmVehiclesProjectHistorization), []);
   const projectionSource = useMemo(() => client(VmVehicleProjectionByProject), []);
+  const usageSource = useMemo(() => client(VmswAndHwConfiguration), []);
   const values = parameters.values;
-  const sharedFilters: SharedFilters | undefined = ready ? {
-    projects: values.selectedProjects, statuses: values.selectedStatuses,
-    vehicleId: values.selectedVehicleIds, contremarque: values.selectedContremarques, vin: values.selectedVins,
-    step: values.selectedSteps, drivetrain: values.selectedDrivetrains, energy: values.selectedEnergies,
-    silh: values.selectedSilhs, usageType: values.selectedUsageTypes,
-  } : undefined;
-
-  function updateSharedFilter(field: SharedFilterField, selected: string[]) {
-    switch (field) {
-      case "projects": emitEvent("projectsChanged", { parameterUpdates: { selectedProjects: selected } }); break;
-      case "statuses": emitEvent("statusesChanged", { parameterUpdates: { selectedStatuses: selected } }); break;
-      case "vehicleId": emitEvent("vehicleIdsChanged", { parameterUpdates: { selectedVehicleIds: selected } }); break;
-      case "contremarque": emitEvent("contremarquesChanged", { parameterUpdates: { selectedContremarques: selected } }); break;
-      case "vin": emitEvent("vinsChanged", { parameterUpdates: { selectedVins: selected } }); break;
-      case "step": emitEvent("stepsChanged", { parameterUpdates: { selectedSteps: selected } }); break;
-      case "drivetrain": emitEvent("drivetrainsChanged", { parameterUpdates: { selectedDrivetrains: selected } }); break;
-      case "energy": emitEvent("energiesChanged", { parameterUpdates: { selectedEnergies: selected } }); break;
-      case "silh": emitEvent("silhsChanged", { parameterUpdates: { selectedSilhs: selected } }); break;
-      case "usageType": emitEvent("usageTypesChanged", { parameterUpdates: { selectedUsageTypes: selected } }); break;
+  const incoming = values.filterState ?? "";
+  const stateRef = useRef(readSharedFilterState());
+  const lastIncoming = useRef<string>();
+  const pendingStates = useRef<string[]>([]);
+  let stateError = "";
+  try {
+    const parsed = readSharedFilterState(incoming);
+    if (lastIncoming.current !== incoming) {
+      const acknowledged = pendingStates.current.indexOf(incoming);
+      // Older host echoes must not uncheck a newer local selection.
+      pendingStates.current = acknowledged < 0 ? [] : pendingStates.current.slice(acknowledged + 1);
+      const newest = pendingStates.current[pendingStates.current.length - 1];
+      stateRef.current = newest ? readSharedFilterState(newest) : parsed;
+      lastIncoming.current = incoming;
     }
+  } catch (error) { stateError = error instanceof Error ? error.message : "Invalid shared filters."; }
+  function updateFilters(previous: PopulationFilters, next: PopulationFilters) {
+    const updated = patchSharedFilterState(stateRef.current, previous, next);
+    if (JSON.stringify(updated) === JSON.stringify(stateRef.current)) return;
+    stateRef.current = updated;
+    const raw = JSON.stringify(updated);
+    pendingStates.current.push(raw);
+    emitEvent("filterStateChanged", { parameterUpdates: { filterState: raw } });
   }
 
   return (
     <CommissioningWidget
-      source={ready ? associationSource : undefined}
-      vehicleSource={vehicleSource}
+      source={ready && !stateError ? values.matchingAssociations?.objectSet : undefined}
+      choiceSource={choiceSource}
+      sharedStateReference={stateError ? "" : JSON.stringify(stateRef.current)}
+      onFiltersChange={updateFilters}
+      vehicleSource={baseVehicles}
+      usageSource={usageSource}
       statusHistorySource={statusHistorySource}
       projectionSource={projectionSource}
-      hostError={parameters.state === "failed" ? "Workshop parameters could not be loaded. Check the widget bindings." : undefined}
-      sharedFilters={sharedFilters}
-      onSharedFilterChange={updateSharedFilter}
+      hostError={stateError || (parameters.state === "failed" ? "Workshop parameters could not be loaded. Check the widget bindings." : ready && (!baseVehicles || !values.matchingAssociations) ? "Bind Base vehicles and Matching vehicle-project associations in Workshop." : undefined)}
       vehicleIdentifierReference={values.vehicleIdentifier}
       unfinishedOnlyReference={values.unfinishedOnly}
       onVehicleIdentifierChange={value => emitEvent("vehicleIdentifierChanged", { parameterUpdates: { vehicleIdentifier: value } })}

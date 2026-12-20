@@ -1,5 +1,5 @@
 import type { ObjectSet } from "@osdk/client";
-import type { VehicleManagementByProjectTable1, VmVehicleManagementMain, VmVehiclesProjectHistorization, VmVehicleProjectionByProject } from "@custom-widget/sdk";
+import type { VehicleManagementByProjectTable1, VmVehicleManagementMain, VmVehiclesProjectHistorization, VmVehicleProjectionByProject, VmswAndHwConfiguration } from "@custom-widget/sdk";
 
 export const PAGE_SIZE = 50;
 export const CHOICE_PAGE_SIZE = 200;
@@ -10,6 +10,7 @@ export type PopulationSource = ObjectSet<VehicleManagementByProjectTable1>;
 export type VehicleSource = ObjectSet<VmVehicleManagementMain>;
 export type ProjectionSource = ObjectSet<VmVehicleProjectionByProject>;
 export type StatusHistorySource = ObjectSet<VmVehiclesProjectHistorization>;
+export type UsageSource = ObjectSet<VmswAndHwConfiguration>;
 export const STATUS_ORDER = [
   "Customer Usage", "Functional Partial", "Blocking Point", "Workshop Activities", "In transit / Shipment",
   "Flying Test", "Update xCU", "Commissioning Phase 1", "Commissioning Phase 2", "Commissioning Phase 3",
@@ -227,6 +228,82 @@ export const SHARED_FILTER_FIELDS = [
 ] as const;
 export type SharedFilterField = typeof SHARED_FILTER_FIELDS[number];
 export type SharedFilters = Partial<Record<SharedFilterField, string[]>>;
+
+// UI uses an empty value for Not specified. Keep an actual empty string distinct.
+export const EMPTY_STRING_CHOICE = "__empty_string__";
+export const filterValueLabel = (value: string) => value === EMPTY_STRING_CHOICE ? "Empty string" : value || "Not specified";
+export interface SharedFilterState {
+  version: 1;
+  query: string;
+  rules: Record<string, { values: string[]; prefix?: string; [key: string]: unknown }>;
+  [key: string]: unknown;
+}
+export function readSharedFilterState(raw?: string): SharedFilterState {
+  if (!raw) return { version: 1, query: "", rules: {} };
+  const state = JSON.parse(raw) as SharedFilterState;
+  if (!state || state.version !== 1 || typeof state.query !== "string" || !state.rules || typeof state.rules !== "object" || Array.isArray(state.rules)) throw new Error("Unsupported shared filter state.");
+  for (const rule of Object.values(state.rules)) {
+    if (!rule || !Array.isArray(rule.values) || rule.values.some(value => typeof value !== "string") || (rule.prefix !== undefined && typeof rule.prefix !== "string")) throw new Error("Invalid shared filter rule.");
+  }
+  return state;
+}
+const sharedField = (field: string) => field === "projects" ? "project" : field === "statuses" ? "status" : field;
+const fromSharedValue = (value: string) => value === "__missing__" ? "" : value === "" ? EMPTY_STRING_CHOICE : value;
+const toSharedValue = (value: string) => value === "" ? "__missing__" : value === EMPTY_STRING_CHOICE ? "" : value;
+export function filtersFromSharedState(state: SharedFilterState, unfinishedOnly = false): PopulationFilters {
+  const values = (field: string) => (state.rules[sharedField(field)]?.values ?? []).map(fromSharedValue);
+  return {
+    search: state.query, projects: values("projects"), statuses: values("statuses").map(normalizeStatus), unfinishedOnly,
+    characteristics: Object.fromEntries(CHARACTERISTIC_FIELDS.map(field => [field, values(field)])),
+  };
+}
+/** Patch only controls changed by Commissioning; retain dates, prefixes and other criteria. */
+export function patchSharedFilterState(state: SharedFilterState, previous: PopulationFilters, next: PopulationFilters): SharedFilterState {
+  const rules = { ...state.rules };
+  for (const field of ["projects", "statuses", ...CHARACTERISTIC_FIELDS] as const) {
+    const before = field === "projects" || field === "statuses" ? previous[field] : previous.characteristics?.[field] ?? [];
+    const after = field === "projects" || field === "statuses" ? next[field] : next.characteristics?.[field] ?? [];
+    if (sameSelection(before, after)) continue;
+    const key = sharedField(field);
+    if (!after.length) delete rules[key];
+    else {
+      rules[key] = { ...rules[key], values: after.map(toSharedValue) };
+      // Selecting explicit Contremarques replaces its inherited prefix criterion.
+      if (field === "contremarque") delete rules[key].prefix;
+    }
+  }
+  return { ...state, query: previous.search === next.search ? state.query : next.search, rules };
+}
+
+/** Usage choices come from effective history, matching the central filter's date semantics. */
+export async function loadSharedUsageOptions(source: UsageSource, vehicles: VehicleSource, raw: string, signal: AbortSignal): Promise<FilterOption[]> {
+  const state = readSharedFilterState(raw);
+  const usage = state.usage as { mode?: string; date?: string } | undefined;
+  if (usage?.mode === "date" && dayNumber(usage.date) === null) throw new Error("Choose a valid usage assessment date.");
+  const instant = usage?.mode === "date" ? `${usage.date}T00:00:00.000Z` : new Date().toISOString();
+  const keys = new Set<string>();
+  let token: string | undefined;
+  do {
+    signal.throwIfAborted();
+    const page = await vehicles.fetchPage({ $select: ["title"], $pageSize: 500, $nextPageToken: token, $snapshot: true });
+    for (const row of page.data) keys.add(row.$primaryKey);
+    token = page.nextPageToken;
+  } while (token);
+  if (!keys.size) return [];
+  const clauses: { vehicleTitle: { $in: string[] } }[] = [];
+  const values = [...keys];
+  for (let index = 0; index < values.length; index += 500) clauses.push({ vehicleTitle: { $in: values.slice(index, index + 500) } });
+  // usageFrom is inclusive; usageTo is exclusive. Preserve existing overlaps.
+  let scoped = source.where({ $or: clauses }).where({ usageFrom: { $lte: instant }, $or: [{ usageTo: { $gt: instant } }, { usageTo: { $isNull: true } }] });
+  const detail = state.rules.usageDetail;
+  if (detail?.values.length) scoped = scoped.where({ $or: detail.values.map(value => value === "__missing__"
+    ? { fleetName: { $isNull: true as const }, customer: { $isNull: true as const } }
+    : { $or: [{ fleetName: { $eq: value } }, { customer: { $eq: value } }] }) });
+  const groups = await scoped.aggregate({ $select: { $count: "unordered" }, $groupBy: { usageType: { $exact: { $limit: FACET_LIMIT, $includeNullValue: true } } } });
+  signal.throwIfAborted();
+  if (groups.length >= FACET_LIMIT) throw new Error("Too many usage types. Refine the base scope.");
+  return groups.map(group => ({ value: group.$group.usageType === "" ? EMPTY_STRING_CHOICE : group.$group.usageType ?? "", count: group.$count }));
+}
 
 export function sharedFilterValues(filters: PopulationFilters, field: SharedFilterField): string[] {
   return field === "statuses" ? [...new Set(filters.statuses.map(normalizeStatus))]
@@ -610,7 +687,7 @@ export function buildCharacteristicFilter(selections: CharacteristicSelections =
   for (const field of CHARACTERISTIC_FIELDS) {
     const values = selections[field];
     if (values?.length) fields.push({ $or: values.flatMap<VehicleCondition>(value => value
-      ? [{ [field]: { $eq: value } }]
+      ? [{ [field]: { $eq: value === EMPTY_STRING_CHOICE ? "" : value } }]
       : [{ [field]: { $isNull: true } }, { [field]: { $eq: "" } }]) });
   }
   return fields.length ? { $and: fields } : undefined;
@@ -630,12 +707,12 @@ export function buildPopulationFilter(filters: PopulationFilters, vehicleKeys: r
   const conditions: PopulationCondition[] = [];
   if (filters.projects.length) {
     conditions.push({ $or: filters.projects.flatMap<PopulationCondition>(value => value
-      ? [{ projectConecned: { $eq: value } }]
+      ? [{ projectConecned: { $eq: value === EMPTY_STRING_CHOICE ? "" : value } }]
       : [{ projectConecned: { $isNull: true } }, { projectConecned: { $eq: "" } }]) });
   }
   if (filters.statuses.length) {
     conditions.push({ $or: expandStatusValues(filters.statuses, statusVariants).flatMap<PopulationCondition>(value => value
-      ? [{ status: { $eq: value } }]
+      ? [{ status: { $eq: value === EMPTY_STRING_CHOICE ? "" : value } }]
       : [{ status: { $isNull: true } }, { status: { $eq: "" } }]) });
   }
   const search = filters.search.trim();
@@ -806,7 +883,7 @@ export async function loadCharacteristicOptions(
           const matches = await loadVehiclesForPage(vehicles, unique, controller.signal, ["title", ...CHARACTERISTIC_FIELDS], CHOICE_PAGE_SIZE);
           check();
           for (const vehicle of matches.values()) for (const field of CHARACTERISTIC_FIELDS) {
-            const value = vehicle[field] ?? "";
+            const value = vehicle[field] === "" ? EMPTY_STRING_CHOICE : vehicle[field] ?? "";
             counts[field].set(value, (counts[field].get(value) ?? 0) + 1);
           }
           onProgress?.(snapshot());
@@ -884,7 +961,7 @@ export async function loadPopulationPage(
 function combineOptions(groups: Array<{ value: string | null | undefined; count: number }>, normalize = (value: string) => value): FilterOption[] {
   const options = new Map<string, number>();
   for (const group of groups) {
-    const value = normalize(group.value ?? "");
+    const value = group.value === "" ? EMPTY_STRING_CHOICE : normalize(group.value ?? "");
     options.set(value, (options.get(value) ?? 0) + group.count);
   }
   return [...options].map(([value, count]) => ({ value, count })).sort((a, b) => a.value.localeCompare(b.value));
